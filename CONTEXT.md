@@ -1,7 +1,8 @@
 # Glosbe → Anki — Project Context
 
-PyQt6 desktop app: search German words on Glosbe, select meanings, edit a preview,
-optionally choose an image, generate German pronunciation with gTTS, then add
+PyQt6 desktop app: search German words on Glosbe, select meanings, choose what
+each Anki field gets with **@token templates**, check the HTML preview, optionally
+choose an image, generate German/English pronunciation with gTTS, then add
 **one Anki note containing all selected meanings** through AnkiConnect.
 No dict.cc requests or dependencies remain.
 
@@ -10,25 +11,35 @@ No dict.cc requests or dependencies remain.
 1. Read this file, then the module owning the requested behavior; do not rebuild
    the former monolithic `dict_anki.py`.
 2. Run offline checks before/after edits. Use existing venv; add no test framework.
-3. Keep generated HTML separate from Qt's display-only HTML. Never submit
-   `HtmlView.toHtml()` directly: it contains temporary collapse markers and omits
-   hidden sections. Popup field source is the Anki payload authority.
-4. Launch real GUI when changing UI behavior. Exercise copying, editing,
-   Ctrl+Z/redo, collapse toggles, audio arrival and resize. Inspect screenshots.
+3. Field HTML starts from `cards.render_field()`; the preview shows it, the user
+   may edit it there (Edit / Preview or HTML tab), and Add sends what each
+   `FieldView.html()` holds (**the card is inserted exactly as previewed**). Never
+   submit `FieldView.toHtml()`: it holds display-only collapse links, 🔊 links and
+   markers and omits collapsed sections; `html()` is the recovered field HTML.
+4. Launch real GUI when changing UI behavior. Exercise copying, text selection,
+   result checkbox clicks/Space, typing @ in Field Mapping, collapse toggles,
+   choosing a picture, audio arrival and resize. Inspect screenshots. Check
+   Windows as well as Linux: localhost resolution, code-page file encoding and
+   window sizing differ there. Anki renders cards with Chromium: Edge/Chrome
+   headless on a page built from the note type's templates + CSS
+   (`modelTemplates`/`modelStyling`, read-only) shows the real card layout.
 5. Do not create/delete real Anki notes for tests. Use mocks or read-only
    `canAddNotes`. Do not rebuild/install unless requested; source edits do not
-   update an already-built executable.
+   update an already-built executable. Live checks must not write the user's
+   config (patch `app.save_config`) or play sound.
+6. Working-tree files are CRLF on Windows (Git stores LF). Keep them CRLF: Git
+   Bash `sed -i` and some editors write LF.
 
 ## Modules
 
 | File | Responsibility |
 |---|---|
-| `app.py` | Main search window, selection, fuzzy filter/copy, field mapping, icon, entry point |
-| `glosbe.py` | Glosbe dictionary/grammar requests, parsing, noun forms, image metadata |
-| `cards.py` | Qt-free card assembly, collapsed examples, field mapping descriptions |
+| `app.py` | Main search window, selection, fuzzy filter/copy, field templates, icon, entry point |
+| `glosbe.py` | Glosbe dictionary/grammar requests, parsing, noun forms and gender, image metadata |
+| `cards.py` | Qt-free card assembly, @token templates → field HTML, gender colours, audio requests |
 | `integrations.py` | AnkiConnect, config persistence, gTTS |
-| `preview.py` | Editable popup, optional image picker, thumbnail/audio workers, media/note submission |
-| `widgets.py` | Shared Qt widgets, editable HTML view, collapse toggles, HTML/text helpers |
+| `preview.py` | Preview popup (a row per field: Edit / Preview and HTML tabs), optional image picker, thumbnail/audio workers, media/note submission |
+| `widgets.py` | Shared Qt widgets: `TemplateEdit` (multi-line template box, @ list), `FieldView` (a field's editable rendered HTML), labels, HTML/text helpers |
 | `test_glosbe.py` | Offline assert-based regression checks; HTTP/Anki writes mocked |
 | `install.py` | PyInstaller build and Linux/Windows desktop registration |
 
@@ -45,7 +56,8 @@ python -m venv venv
 venv/bin/pip install -r requirements.txt
 venv/bin/python app.py
 
-# Offline checks: no real Anki notes created.
+# Offline checks: no real Anki notes created. The script defaults
+# QT_QPA_PLATFORM to offscreen, so `python test_glosbe.py` works on Windows too.
 QT_QPA_PLATFORM=offscreen venv/bin/python test_glosbe.py
 
 # Build executable and install desktop integration on target OS.
@@ -80,6 +92,7 @@ Windows uses `venv\Scripts\python.exe` instead of `venv/bin/python`.
         "english_examples": ["..."],
         "url": "https://glosbe.com/de/en/Eingang",
         "declension": "...",        # Native collapsed <details> table, or ""
+        "gender": "m",              # "m"/"f"/"n" from the summary, or None
     }],
     "images": [{"id": "332082", "description": "entrance", "url": "https://glosbe.com/..."}],
     "warning": "",
@@ -98,6 +111,9 @@ Windows uses `venv\Scripts\python.exe` instead of `venv/bin/python`.
   table's nominative definite-article/noun columns supply singular/plural forms.
   Never infer plural spelling. Grammar request failures retain meanings and show
   a warning; unavailable forms are not guessed.
+- The declension table is centred like the rest of the card: `align="center"`
+  (Qt) plus `margin:8px auto 0` (Chromium/Anki) on the table, `text-align:center`
+  on cells. `text-align` alone never moves a table.
 - Images come from `[data-testid="translation-images"]`: numeric IDs, HTTPS
   `glosbe.com` URLs only. No dict.cc/Shutterstock fallback, no warm-up request.
 - Blank query or HTTP 404 returns empty results/images. Other dictionary HTTP
@@ -106,8 +122,14 @@ Windows uses `venv\Scripts\python.exe` instead of `venv/bin/python`.
 ## Main search window — `app.py`
 
 - Live search: at least two characters, 600 ms debounce. Search runs in QThread.
-- Each unchecked rich-text row represents one complete meaning. Native checkboxes
-  remain usable through `_MeaningDelegate`. Section headers carry no UserRole data.
+- Each unchecked rich-text row represents one complete meaning. Section headers
+  carry no UserRole data. Each meaning row's text area is a `_SelectableMeaning`
+  label opened as a persistent editor by `_MeaningDelegate`; the native checkbox
+  beside it stays uncovered. Qt treats rows with editors specially, so
+  `_ResultsList.edit()` runs the delegate's checkbox handling first (click, Space)
+  and never moves focus into labels, and the delegate ignores label focus-out
+  (otherwise Qt drops the next click on that row). Moving/clearing rows closes
+  labels; `_open_row_labels()` reopens them. `paint()` draws text only without one.
 - German heading includes article/plural when known and part of speech.
   **No noun declension table in main window**; table belongs in preview popup.
 - Ctrl+F shows fuzzy filter; matching rows move first, others dim. Escape restores
@@ -115,107 +137,213 @@ Windows uses `venv\Scripts\python.exe` instead of `venv/bin/python`.
   Matching ignores case/accents/ß, supports substring, in-order letters and typos.
 - Ctrl+C copies checked rows in current order, otherwise current row. Right-click:
   **Copy checked**, **Copy this row**. Copy retains complete bilingual block.
-- All content text is copyable: search rows, German heading, actual field names,
-  mapping samples, popup title/content, image captions and audio filename.
-  `ContentLabel` supports mouse/keyboard selection; deck/note selections use
-  `CopyableComboBox` (read-only line edit, selectable/copyable value).
-  Static buttons, section titles, status messages and instructions are system UI
-  text, not content-copy targets. Mapping options remain normal selection controls.
-- Deck, note type and field names load from AnkiConnect. Mapping descriptions,
-  tooltips and selected-content samples identify what each actual Anki field gets.
-  Config saves when popup opens.
+  With text selected in a row, Ctrl+C and the menu's first item **Copy** copy that
+  selection as plain text (the HTML would carry the dark theme's colours).
+- **Selectable text is limited, by user request, to the result rows, the
+  headword label below the search bar** (`ContentLabel`) **and the preview's
+  field tabs** (selectable and editable, by later request). Do not make other
+  labels, field names, popup titles/captions or combos selectable. Deck/note type
+  selectors are plain non-editable `QComboBox`es: an editable combo opens no list
+  when its text is clicked, and `setCurrentText()` on it does not change the
+  current item.
+- Deck and note type names load from AnkiConnect in `AnkiLoader` (QThread) after
+  the window is shown; field names and card templates load on note type change,
+  with failures shown in the status bar.
+- Field Mapping: one `TemplateEdit` per Anki field holding an @token template
+  (see below); empty = skip the field. It is a `QPlainTextEdit` (Enter starts a
+  new line, by user request) that grows with its lines and reports that height as
+  its minimum; Tab still moves focus. Typing `@` opens a `QCompleter` list of all
+  tokens (contains-match, so `@sent` finds both sentence tokens); while it is
+  open, Enter, Tab or a click inserts the token at the cursor as one undo step
+  (`keyPressEvent` leaves those keys to the completer). The popup paints rows
+  with a `QItemDelegate`, so its colours come from `selection-*` palette
+  properties, not `::item` rules.
+- Each template's sample (that field's text for the checked or first meaning;
+  `<details>` as their summary, sounds as 🔊) shows **on hover** as its tooltip,
+  by user request, with a short @, separator, /@ and // hint; there is no sample
+  column. `MainWindow._samples` keeps it as one line for tests. A field no card
+  template displays (`shown_fields()` of `modelTemplates`; `{{#F}}` only tests)
+  gets a ⚠ line in that tooltip, an amber field name with the warning on hover,
+  and a "not shown on any card" note in the preview.
+  Goethe Vocab List's templates never show `{{picture}}`: use `@Image` in a
+  field the cards show (e.g. en_note).
+- Field Mapping sits in a `FitScrollArea`: it prefers its full height, keeps at
+  least two rows, and scrolls instead of squeezing the rows. A field is as tall
+  as its template's lines. Only a minimum width is set on the window: an
+  explicit minimum height overrides the layout minimum and let a short window
+  crush the rows. Initial
+  height is 85% of the available screen (max 960 px), since Qt otherwise caps it
+  at 2/3 of the screen.
+- Preview with every template empty shows a status hint, not an empty popup.
+  Config saves when popup opens. The note type's card templates (read on model
+  change) go to the popup for its row order; `{}` if AnkiConnect couldn't give them.
 
-## Card assembly and mappings — `cards.py`
+## Card assembly and field templates — `cards.py`
 
 `card_pair` prepares each search row. `combine_meanings` joins checked meanings in
-current list order into one note:
+current list order into one note. Each Anki field has a template of @tokens, by
+user request; anything can follow anything. **What is typed between tokens
+appears between them, as typed** (user request): `@German word, @English word`
+gives "der Eingang (noun), entrance …"; a space keeps them on one line and a new
+line in the template (Enter) is a `<br>`. So word content is inline (`<span>`s,
+lines split by `<br>`; `_inline_blocks()` converts Glosbe's English blocks).
+Example sentences and `@Declension` are collapsed `<details>` sections and
+`@Link` a right-aligned div: blocks on lines of their own, so `render_field()`
+drops spaces and new lines typed right beside a block (they would only add an
+empty line). Text is HTML-escaped. Tokens match case-insensitively with any
+spacing; the longest name wins and `@Images` stays text.
+A token written **`/@`** shows nothing but is still what the next `@Audio`
+speaks: `/@German Sentence @Audio` puts only the sentences' sound in the field
+(user request). A silenced `/@Audio` makes no clip. **`//` writes a `/`** (user
+request), e.g. before a token: `//@German word`; a lone `/` elsewhere is text.
 
-| Mapping | Field content |
+| Token | Content |
 |---|---|
-| German word | Centered headword, article/plural, part of speech, pronunciation, collapsed German examples, collapsed noun declension; bottom-right `[+]` Glosbe link |
-| English translation | Centered meaning + part of speech + definitions, collapsed English examples per meaning; meanings remain vertically ordered, no divider lines or extra blank gaps |
-| Declension | Optional additional field containing collapsed noun declension; German side still includes table |
-| Image | Selected Glosbe thumbnail reference, or empty if **No image** |
-| Audio | Pronunciation sound tag only |
-| Skip | Omitted from note payload |
+| `@German word` | Headword, article/plural, part of speech in its gender colour, nothing else (declension and link are separate tokens, by user request) |
+| `@German Sentence` | German example sentences, deduplicated, one paragraph each, **collapsed under "Beispielsätze"** (as before templates; user request) |
+| `@English word` | Each meaning + part of speech + definitions, one line each; no dividers or gaps |
+| `@English Sentence` | English examples **collapsed under "Example sentences"**; a meaning's sentences share one paragraph joined by spaces |
+| `@Declension` | Collapsed noun declension |
+| `@Link` | Right-aligned `[+]` Glosbe link; **always last in the field** (bottom-right corner) wherever it is written |
+| `@Audio` | Sound tag speaking the closest text token before it, shown or `/@` (skipping `@Audio`, `@Image`, `@Declension`, `@Link`), in that token's language; alone, the German word |
+| `@Image` | Chosen picture's `<img>` (inline: Enter before it for a line of its own), or empty with **No image** |
 
-German examples are deduplicated. German/English examples and noun declension
-start collapsed via native `<details><summary>`. English example sentences within
-each meaning share one zero-margin paragraph, joined by spaces; do not add `<br>`,
-`<hr>` or separate paragraph breaks between those sentences. English meaning
-headings/definitions have zero padding/margins; search rows keep bilingual layout.
-Sources are not included.
-TTS speaks only headword's singular/plural, not examples, part of speech or links.
-Anki note templates determine actual generated cards; one note may yield multiple
-cards depending on chosen note type.
+- `render_field()` output is the exact field HTML: `<div style="text-align:center;
+  color:black">…</div>`, or "" when nothing renders. **Everything centred except
+  `[+]`; text black except the headword line: masculine red, feminine blue,
+  neuter green** (user's colours, the same as Goethe Vocab List's own script).
+  The explicit black matters: that note type's template script colours the whole
+  de_word block by its first word. Gender comes from Glosbe's summary, else a
+  noun's der/die/das; other parts of speech stay black.
+- Saved settings: `config["templates"][model][field]`, `config["template_format"]
+  = 2`. Templates saved before (format 1, when each content token began its own
+  line) are rewritten once on start by `upgrade_template()`, a new line before
+  each German/English/Image token that isn't first, so cards keep their look.
+  Older one-option `config["mappings"]` convert via `LEGACY_OPTIONS` (German word
+  → `@German word @Audio` / `@German Sentence` / `@Declension @Link` on three
+  lines, English translation → `@English word` / `@English Sentence`,
+  Declension/Image/Audio → their token, Skip/unknown → empty).
+- TTS: German word speaks singular/plural (` | ` → `, `), never part of speech or
+  links; English word speaks the meanings; sentences their plain text.
+- Sentences and declension start collapsed via native `<details><summary>`;
+  hover samples in Field Mapping show such a section by its summary. Sources are
+  not included. Anki note templates determine actual generated cards; one note
+  may yield multiple cards depending on chosen note type.
 
 ## Preview popup — `preview.py`, `widgets.py`
 
-- Each mapped field shows actual Anki field name and mapping label.
-- German/English/Declension fields have **Edit / Preview** and **HTML** tabs.
-  Rendered text is directly editable; expand examples/declension before editing
-  them. HTML tab edits full source, including hidden content. Changes sync both
-  ways and are used in final note. Other fields use editable line edits.
-- Qt does not support native `<details>`. `HtmlView` renders independent indexed
-  toggle links, retains original hidden HTML and recovers edited sections through
-  named anchors. Preview-only toggle markers never enter Anki payload.
+- By user request the popup is **the preview page from before the HTML-only
+  version**: a `QFormLayout` row per field with a non-empty template, in a scroll
+  area. Label: field name in bold, its template below (and an orange "not shown
+  on any card" for fields no card displays); labels are not selectable. Widget: a
+  `QTabWidget` with **Edit / Preview** (a `FieldView`, the rendered HTML, Arial
+  20 px, on black: the user tried the app's native background and preferred
+  black; a blue outline while editing) and **HTML** (`_SourceEdit`, a
+  `QPlainTextEdit` with the field's source, styled by the app's
+  `QPlainTextEdit` rule). The two stay in step: editing either marks the field
+  dirty and updates the other (`_on_preview_edited` / `_on_source_edited`;
+  `_show()` sets both).
+- Row order comes from the note type's first card (`card_sides()` of
+  `modelTemplates`, passed as `card_templates`): front fields, the fields its back
+  adds, fields only other cards show, then fields no card shows. Without card
+  templates: note order. Anki gets every field by name either way.
+- Heights: a `QTabWidget` is as tall as its tallest page's size hint, whatever
+  the size policies, so `FieldView` and `_SourceEdit` report their fitted height
+  (the source: none) and the tabs have a Fixed vertical policy. Each row is as
+  tall as its preview; while its HTML tab is open, at least 210 px.
+- **Black is display only** (user request): the field HTML gets no background
+  and keeps its `color:black` wrapper. `_render()` drops the wrapper's colour so
+  the field's text shows in the view's white; `_edited_html()` re-wraps edits in
+  the black wrapper, and Qt writes no colour for that default text.
+- **The views are selectable and editable** (later user request). An edit marks
+  the field dirty; **what the views hold is exactly what Add sends**
+  (`fields()`), except `[sound:…]` tags whose clip doesn't exist (failed or still
+  generating), which `_payload()` drops.
+- Qt has no `<details>`: each becomes a ▸/▾ link that opens/closes it (closed
+  first, as in Anki); `[sound:…]` becomes a 🔊 link that plays that clip. After an
+  edit, `_edited_html()` rebuilds the field from Qt's document: each section from
+  its header link to a named `section-end:N` anchor (+ zero-width space, which
+  Qt keeps) goes back into its `<details>`, a collapsed section keeps its hidden
+  content, 🔊 links become sound tags again, stray markers go, and the result is
+  wrapped in the black centred div. Qt rewrites edited markup (`<p align>`,
+  `<span style>`); Anki shows it the same.
+- `setHtml()` clears Qt's undo stack, so each view keeps field-HTML snapshots:
+  Ctrl+Z/Ctrl+Y and the context menu's Undo/Redo walk them. Toggling a section is
+  not an edit.
+- Sound tags are there from the start: clip names depend only on the spoken
+  text. Audio arriving never re-renders a field.
+- Changing the picture re-renders untouched fields; an edited field keeps its
+  text and only gets its Glosbe `<img>` swapped, removed (**No image**) or, if
+  its template has `@Image`, inserted before the `[+]` link.
+- Pictures are served by `loadResource()` from the dialog's shared image dict;
+  views never load files or URLs from field HTML. A thumbnail arriving after it
+  was chosen re-lays out the views (`markContentsDirty`), without `setHtml`.
 - Never call `setHtml` during resize: Qt layout re-entry previously duplicated
   entire documents. Render only for changed content or explicit toggles.
-- `setHtml()` clears Qt undo history. `HtmlView` therefore records canonical HTML
-  snapshots; Ctrl+Z, Ctrl+Shift+Z/Ctrl+Y and right-click Undo/Redo restore those
-  snapshots, including hidden content. Toggles are presentation state, not edits.
-  `set_content(record=True)` records source edits; initial/programmatic content
-  loads reset history. Synchronization uses QTextCursor replacements, not
-  `QPlainTextEdit.setPlainText()`, so HTML-tab native undo remains usable.
-- Named `section-end:N` anchors sit at the end of each existing section block,
-  never in extra paragraphs; pronunciation uses a named anchor plus invisible
-  character. Remove display markers when reconstructing canonical HTML.
-  Preserve these boundaries when changing rich editing or compact spacing.
-- User-edited fields are dirty and not overwritten by arriving audio/thumbnails.
-  Sound-tag synchronization changes only audio references. Choosing a thumbnail
-  or **No image** explicitly replaces mapped Image field content.
 - Optional image picker starts on **No image**; no thumbnail auto-selected.
   Select a thumbnail to include it; choose **No image** again to remove it.
-  No image media is stored when none selected. Right-click loaded thumbnail:
-  **Copy**. Images and TTS load in separate QThreads.
-- Outer content scroll and fixed-height thumbnail strip are separate widgets;
-  dialog height must never stretch thumbnail area. Add/Cancel stay outside scroll.
-- Audio auto-plays when ready. German field embeds `[sound:google-….mp3]`.
-  Filename = SHA-1 of spoken text split into five eight-character groups:
-  `google-{8}-{8}-{8}-{8}-{8}.mp3` (HyperTTS convention).
-- **Regenerate** uses current German field's first text line, excluding HTML,
-  part of speech and existing sound tags. Add disabled during regeneration.
+  Right-click loaded thumbnail: **Copy**. Images and TTS load in separate QThreads.
+- The fixed-height thumbnail strip never stretches; the preview takes the space.
+- One `AudioWorker` generates every clip the templates need, German word first.
+  The first clip of each run plays by itself; **Play** plays the first clip.
+  Filename = SHA-1 of the spoken text in five eight-character groups,
+  `google-{8}-{8}-{8}-{8}-{8}.mp3` (HyperTTS convention); non-German clips hash
+  `"{lang}:{text}"`. **Regenerate** makes all
+  clips again; Add is disabled meanwhile.
 - `[+]` opens matching HTTPS Glosbe page through OS browser. Other URL schemes
   and hosts are not opened by preview link handler.
-- Closing popup stops/joins workers and releases temporary audio file.
+- Closing popup stops/joins workers and releases temporary audio files.
 
 ## Anki and settings — `integrations.py`
 
-- `anki(action, **params)` posts AnkiConnect v6 JSON to `http://localhost:8765`,
-  checks HTTP status, raises on returned API errors.
-- Add stores selected image (`dict_anki_glosbe_img_{id}.jpg`) and generated audio
-  through `storeMediaFile`, then submits one `addNote`, tag `glosbe`, duplicates
-  disallowed. No image selected means empty Image field, no image upload.
-- `note.fields` receives edited/generated HTML verbatim, never double-escaped.
-  Collapse toggles and rendered editing must preserve hidden example/table content.
-- Config: `~/.dict_anki.json`, last deck/model and per-model field mappings.
-  Keep legacy filename so existing user settings continue loading.
-- All pronunciation comes from gTTS, German language. Replace ` | ` with `, `
-  when speaking singular/plural.
+- `anki(action, **params)` posts AnkiConnect v6 JSON to `http://127.0.0.1:8765`,
+  checks HTTP status, raises on returned API errors. Never use `localhost`: on
+  Windows it resolves to `::1` first and every request waited ~2 s for the IPv4
+  fallback (AnkiConnect binds 127.0.0.1). A refused connection still takes ~2 s
+  on Windows, so keep Anki calls off startup's UI thread.
+- Add stores the selected image (`dict_anki_glosbe_img_{id}.jpg`) and each audio
+  clip that the fields reference through `storeMediaFile`, then submits one
+  `addNote`, tag `glosbe`, duplicates disallowed. No image selected means empty
+  `@Image`, no image upload. A chosen image that cannot be downloaded stops Add.
+- `note.fields` receives the rendered HTML verbatim, never double-escaped.
+- Config: `~/.dict_anki.json`: last `deck`/`model`, per-model field `templates`,
+  `template_format`, and legacy one-option `mappings` (read only, for
+  conversion). Keep legacy filename so existing user settings continue loading.
+  Written as UTF-8; files from older Windows builds (ANSI code page, e.g. cp1252
+  `ö`) are read through a locale-encoding fallback.
+- All pronunciation comes from gTTS: `lang="de"` for German tokens, `"en"`
+  (Google's default English voice) for English ones, by user request. Replace
+  ` | ` with `, ` when speaking singular/plural.
 
 ## Regression checks and verification boundaries
 
-`test_glosbe.py` covers parser/URL handling, sanitized HTML, noun forms, grammar
-request failure, selection/filter/copy, mappings, combined notes, collapse toggles,
-HTML/rich-text edit synchronization, hidden-content preservation, optional image
-selection/removal, repeated-resize duplication, audio tags, content copying,
-Ctrl+Z/redo across toggles/tab changes/media updates, compact English formatting
-and mocked Anki payloads.
+`test_glosbe.py` covers parser/URL handling, sanitized HTML, noun forms and
+gender, centred declension, grammar request failure, selection/filter/copy,
+template parsing/rendering (text between tokens kept as typed, new lines, //,
+inline tokens, no empty lines beside blocks, separate @Declension, @Link last,
+/@ silent tokens, gender colours, escaping, format-1 template upgrade,
+card_sides), collapsed German/English sentences, @Audio sources and languages,
+the @ completer (filter, Enter, Tab, undo) and Enter for a new line, hover
+samples, legacy mapping conversion, fields no card shows, the row preview (first
+card's order, name + template labels, Edit / Preview and HTML tabs kept in step,
+black display with black text shown white but stored black), its field views
+(selectable/editable, an edit keeping collapsed sections, sound tag and [+],
+toggles after edits, Ctrl+Z, 🔊 click playback, a late picture actually drawn,
+picture swaps in an edited field, no resize re-render), payload == preview
+(edits included; missing clips' tags dropped), media stored only when
+referenced, result-row text selection/copy and checkbox click/Space toggling,
+which labels are (not) selectable, compact English formatting, threaded Anki
+loading and saved-choice selection, uncrushed scrolling field mapping, the
+all-empty preview guard, the 127.0.0.1 URL and UTF-8/legacy config encoding.
 Tests must not create notes in user's live collection.
 
-Live GUI checks use real search, popup editing/toggles and loaded thumbnails;
-inspect screenshots, not only imports. AnkiConnect `canAddNotes` validates payload
-acceptance without creating a note; it does not prove final template rendering.
+Live GUI checks use real search, typing @, popup toggles and loaded thumbnails;
+inspect screenshots, not only imports. Qt cursor positions count UTF-16 units:
+🔊 is two. AnkiConnect `canAddNotes` validates payload acceptance without
+creating a note; it does not prove final template rendering (render the
+templates in a Chromium browser for that, as above). With Anki closed, live
+checks can still pass known card templates to the preview and skip
+`canAddNotes`.
 
 ## Icons and compatibility
 

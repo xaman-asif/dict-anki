@@ -1,21 +1,22 @@
 """Preview, media selection, pronunciation, and adding one Anki note."""
-import hashlib
-from html import escape
 import os
+import re
 import tempfile
+from html import escape
+
+from bs4 import BeautifulSoup
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QUrl, QSize
 from PyQt6.QtGui import QImage, QIcon, QPixmap
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtWidgets import (
-    QApplication, QDialog, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTabWidget, QGroupBox,
-    QSizePolicy, QScrollArea, QButtonGroup, QToolButton, QFrame, QMenu,
+    QApplication, QDialog, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QPushButton,
+    QPlainTextEdit, QTabWidget, QGroupBox, QSizePolicy, QScrollArea, QButtonGroup, QToolButton, QFrame, QMenu,
 )
 
-from cards import FIELD_HELP, HTML_FIELDS
+from cards import audio_filename, card_sides, field_audio, parse_template, render_field, speech
 from integrations import anki, store_anki_media, tts_audio
-from widgets import AutoFitLabel, ContentLabel, FitLineEdit, HtmlView, primary, spoken_german, strip_sound_tags
+from widgets import AutoFitLabel, FieldView, primary
 
 _IMG_BTN_STYLE = """
     QToolButton {
@@ -31,13 +32,19 @@ _IMG_BTN_STYLE = """
     }
     QToolButton:hover { border-color: #606060; }
 """
+_NOT_SHOWN = "not shown on any card"
+_GLOSBE_IMG_RE = re.compile(r'<img\b[^>]*\bsrc="dict_anki_glosbe_img_[^"]*"[^>]*>')
 
 
-def _audio_filename_for(text: str) -> str:
-    """Deterministic filename: google-{sha1_in_5_groups}.mp3 (same format as HyperTTS)."""
-    spoken = text.replace(" | ", ", ")
-    h = hashlib.sha1(spoken.encode()).hexdigest()
-    return f"google-{h[:8]}-{h[8:16]}-{h[16:24]}-{h[24:32]}-{h[32:40]}.mp3"
+class _SourceEdit(QPlainTextEdit):
+    """A field's HTML tab. A tab widget is as tall as its tallest page's size hint
+    (size policies aside), so this one asks for no height: the preview sets the
+    row's height and the source scrolls within it."""
+    def sizeHint(self) -> QSize:
+        return QSize(super().sizeHint().width(), 0)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(super().minimumSizeHint().width(), 0)
 
 
 class ThumbnailLoader(QThread):
@@ -65,44 +72,59 @@ class ThumbnailLoader(QThread):
 
 
 class AudioWorker(QThread):
-    """Generates German TTS for the full formatted string via gTTS."""
-    ready = pyqtSignal(bytes)
+    """gTTS for each (language, text) clip, one after another."""
+    ready = pyqtSignal(str, str, bytes)
     error = pyqtSignal(str)
 
-    def __init__(self, text: str):
+    def __init__(self, requests: list[tuple[str, str]]):
         super().__init__()
-        self.text = text
+        self.requests = requests
 
     def run(self):
-        data = tts_audio(self.text)
-        if data:
-            self.ready.emit(data)
-        else:
-            self.error.emit("gTTS failed — check internet connection")
+        for language, text in self.requests:
+            if self.isInterruptionRequested():
+                return
+            data = tts_audio(text, language)
+            if data:
+                self.ready.emit(language, text, data)
+            else:
+                self.error.emit("gTTS failed — check internet connection")
 
 
 # ── Preview Dialog ────────────────────────────────────────────────────────────
 
 class PreviewDialog(QDialog):
-    def __init__(self, card: dict, images: list[dict],
-                 audio_text: str,
-                 deck: str, model: str, field_mapping: dict[str, str],
-                 parent=None):
+    """A row per field: its name and template, an Edit / Preview tab (the HTML
+    rendered, selectable and editable) and an HTML tab (its source). Add sends
+    exactly what they hold."""
+    def __init__(self, card: dict, images: list[dict], deck: str, model: str,
+                 templates: dict[str, str], hidden_fields=(), card_templates=None, parent=None):
         super().__init__(parent)
         self.card          = card
         self.images        = images
-        self.audio_text    = audio_text   # full formatted string, e.g. "der Tisch | die Tische"
         self.deck          = deck
         self.model         = model
-        self.field_mapping = field_mapping
+        self.templates     = {field: t for field, t in templates.items() if t.strip()}   # "" = skip
+        self.hidden_fields = set(hidden_fields)   # fields no card template displays
+        self.card_templates = card_templates or {}  # the note type's, for the card's field order
 
-        self._audio_data: bytes | None  = None
-        self._tmp_audio:  str   | None  = None
+        # The word's pronunciation first: it is generated first and plays by itself.
+        word = speech(card, "German word")
+        self._requests = sorted(dict.fromkeys(
+            request for template in self.templates.values() for request in field_audio(template, card)),
+            key=lambda request: request != word)
+        self._clips:     dict[tuple[str, str], bytes] = {}
+        # Clip names don't depend on the audio: [sound:…] tags are there from the start.
+        self._sounds = {request: audio_filename(*request) for request in self._requests}
+        self._images:    dict[str, QImage] = {}   # picture name → image, for every view
+        self._views:     dict[str, FieldView] = {}       # Edit / Preview tab of each field
+        self._sources:   dict[str, QPlainTextEdit] = {}  # HTML tab of each field
+        self._dirty:     set[str] = set()         # fields the user edited
+        self._tmp_audio: dict[str, str] = {}      # clip file name → temporary file
+        self._audio_failed = False
+        self._autoplay = False
         self._img_data:   list[bytes | None] = [None] * len(images)
         self._img_btns:   list[QToolButton]  = []
-        self._field_edits: dict[str, QLineEdit | QPlainTextEdit] = {}  # editable field widgets
-        self._field_dirty: set[str]             = set()  # fields user has manually edited
-        self._field_views: dict[str, HtmlView] = {}
         self._thumb_worker: ThumbnailLoader | None = None
         self._audio_worker: AudioWorker     | None = None
 
@@ -111,9 +133,8 @@ class PreviewDialog(QDialog):
         self._player.setAudioOutput(self._aout)
 
         self._build_ui()
-        self._fit_width(initial=True)
-        for edit in self._field_edits.values():
-            edit.textChanged.connect(lambda *args: self._fit_width())
+        self._size_to_screen()
+        self._refresh_preview()
         self._start_workers()
 
     # ── construction ──────────────────────────────────────────────────────
@@ -122,13 +143,7 @@ class PreviewDialog(QDialog):
         self.setWindowTitle("Preview & Add")
         self.setMinimumSize(520, 500)
 
-        outer = QVBoxLayout(self)
-        content_scroll = QScrollArea()
-        content_scroll.setWidgetResizable(True)
-        content = QWidget()
-        content_scroll.setWidget(content)
-        outer.addWidget(content_scroll)
-        vbox = QVBoxLayout(content)
+        vbox = QVBoxLayout(self)
         vbox.setSpacing(12)
         vbox.setContentsMargins(18, 18, 18, 18)
 
@@ -187,7 +202,7 @@ class PreviewDialog(QDialog):
             image_scroll.setWidget(container)
             img_vbox.addWidget(image_scroll)
 
-            self._img_caption = ContentLabel("No image selected")
+            self._img_caption = QLabel("No image selected")
             self._img_caption.setStyleSheet("color: #888; font-size: 11px;")
             img_vbox.addWidget(self._img_caption)
 
@@ -205,10 +220,11 @@ class PreviewDialog(QDialog):
         self._play_btn.clicked.connect(self._on_play)
         self._regen_btn = QPushButton("⟳  Regenerate")
         self._regen_btn.setMinimumHeight(30)
-        self._regen_btn.setToolTip("Regenerate audio from the German word field (e.g. Front)")
+        self._regen_btn.setToolTip("Generate the audio again")
         self._regen_btn.setEnabled(False)
         self._regen_btn.clicked.connect(self._on_regenerate)
-        self._audio_lbl = ContentLabel("Generating audio…")
+        self._audio_lbl = QLabel("Generating audio…" if self._requests
+                                 else "No @Audio in Field Mapping")
         self._audio_lbl.setStyleSheet("color: #888; font-size: 11px;")
         audio_row.addWidget(self._play_btn)
         audio_row.addSpacing(6)
@@ -218,46 +234,29 @@ class PreviewDialog(QDialog):
         audio_row.addStretch()
         vbox.addLayout(audio_row)
 
-        # ── Card / field preview ──────────────────────────────────────────
+        # ── Card / field preview: a row per field, as before the HTML preview ──
         prev_box  = QGroupBox("Card Preview")
         prev_vbox = QVBoxLayout(prev_box)
         prev_vbox.setContentsMargins(12, 10, 12, 10)
         prev_vbox.setSpacing(8)
-
-        field_form = QFormLayout()
+        form_widget = QWidget()
+        field_form = QFormLayout(form_widget)
         field_form.setSpacing(8)
-        for field, mapping in self.field_mapping.items():
-            if mapping == "Skip":
-                continue
-            value = self._field_value(mapping)
-            if mapping in HTML_FIELDS:
-                tabs = QTabWidget()
-                view = HtmlView()
-                view.set_content(value)
-                edit = QPlainTextEdit(value)
-                edit.textChanged.connect(lambda f=field: self._on_field_edited(f))
-                view.edited.connect(lambda html, f=field: self._on_preview_edited(f, html))
-                view.setToolTip("Edit text directly. Expand examples or declension to edit them; HTML tab edits source.")
-                tabs.addTab(view, "Edit / Preview")
-                tabs.addTab(edit, "HTML")
-                tabs.setFixedHeight(280 if mapping in ("English translation", "Declension") else 210)
-                self._field_views[field] = view
-                widget = tabs
-            else:
-                edit = FitLineEdit(value)
-                edit.textEdited.connect(lambda _, f=field: self._field_dirty.add(f))
-                widget = edit
-            edit.setToolTip(FIELD_HELP[mapping])
-            label = ContentLabel(f"<b>{escape(field)}</b><br><small>{escape(mapping)}</small>")
-            field_form.addRow(label, widget)
-            self._field_edits[field] = edit
-        prev_vbox.addLayout(field_form)
-        prev_vbox.addWidget(QLabel("Preview approximates field content; Anki note templates control final card layout."))
-        vbox.addWidget(prev_box)
-        content.setMinimumWidth(480)
-        content_scroll.setMinimumHeight(min(content.sizeHint().height() + 8,
-                                    int(self.screen().availableGeometry().height() * 0.7)))
-        vbox.addStretch(1)
+        field_form.setContentsMargins(0, 0, 6, 0)
+        for field in [field for group in self._card_order() for field in group]:
+            field_form.addRow(self._field_label(field), self._field_tabs(field))
+        self._fields_scroll = QScrollArea()
+        self._fields_scroll.setWidgetResizable(True)
+        self._fields_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._fields_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._fields_scroll.setMinimumHeight(160)
+        self._fields_scroll.setWidget(form_widget)
+        prev_vbox.addWidget(self._fields_scroll)
+        note = QLabel("Preview approximates field content; Anki note templates control final card layout.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #888; font-size: 11px;")
+        prev_vbox.addWidget(note)
+        vbox.addWidget(prev_box, 1)
 
         sep2 = QFrame()
         sep2.setFrameShape(QFrame.Shape.HLine)
@@ -280,37 +279,79 @@ class PreviewDialog(QDialog):
         bot.addWidget(cancel_btn)
         bot.addSpacing(6)
         bot.addWidget(self._add_btn)
-        outer.addLayout(bot)
+        vbox.addLayout(bot)
 
-    def _fit_width(self, initial: bool = False):
-        """Grow (never shrink) the dialog so every field value is fully visible,
-        up to 90% of the screen width."""
-        screen = self.screen() or QApplication.primaryScreen()
-        avail  = screen.availableGeometry()
-        max_w  = int(avail.width() * 0.9)
-        if initial:
-            self.ensurePolished()  # apply stylesheet fonts before measuring text
-            hint = self.sizeHint()
-            self.resize(min(max(hint.width(), self.minimumWidth()), max_w),
-                        max(hint.height(), self.minimumHeight()))
+    def _card_order(self) -> tuple[list[str], list[str], list[str], list[str]]:
+        """Fields on the first card's front, those its back adds, those only other
+        cards show, and those no card shows."""
+        front_names, back_names = card_sides(self.card_templates)
+        shown = [field for field in self.templates if field not in self.hidden_fields]
+        front = [field for name in front_names for field in shown if field.casefold() == name]
+        back = [field for name in back_names for field in shown if field.casefold() == name]
+        other = [field for field in shown if field not in front and field not in back]
+        return front, back, other, [field for field in self.templates if field in self.hidden_fields]
+
+    def _field_label(self, field: str) -> QLabel:
+        """Field name in bold, its template below (and a note if no card shows it)."""
+        text = f"<b>{escape(field)}</b><br><small>{escape(self.templates[field]).replace(chr(10), '<br>')}</small>"
+        if field in self.hidden_fields:
+            text += f'<br><small style="color:#b86e00">{_NOT_SHOWN}</small>'
+        label = QLabel(text)
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setWordWrap(True)
+        label.setMaximumWidth(170)
+        return label
+
+    def _field_tabs(self, field: str) -> QTabWidget:
+        """Edit / Preview (the HTML rendered, editable) and HTML (its source), kept in step."""
+        view = FieldView(self._images)
+        view.setToolTip("Edit text directly; ▸ opens collapsed sections. The HTML tab edits the source.")
+        view.sound_clicked.connect(self._play)
+        view.edited.connect(lambda html, name=field: self._on_preview_edited(name, html))
+        source = _SourceEdit()
+        source.setTabChangesFocus(True)
+        source.textChanged.connect(lambda name=field: self._on_source_edited(name))
+        tabs = QTabWidget()
+        # As tall as the preview's content: spare room in the scroll area stays below the rows.
+        tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        tabs.addTab(view, "Edit / Preview")
+        tabs.addTab(source, "HTML")
+        # Room to edit the source while its tab is open, like the old fixed-height tabs.
+        tabs.currentChanged.connect(lambda index, t=tabs: t.setMinimumHeight(210 if index == 1 else 0))
+        self._views[field] = view
+        self._sources[field] = source
+        return tabs
+
+    def _show(self, field: str, html: str, record: bool = False):
+        """Field HTML into both tabs; `record` keeps it undoable."""
+        self._views[field].set_content(html, record=record)
+        self._set_source(field, html, record)
+
+    def _set_source(self, field: str, html: str, record: bool = True):
+        source = self._sources[field]
+        if source.toPlainText() == html:
             return
-        # Widen by however much the most cramped field lacks. Measured on the
-        # edits directly: the layouts' cached size hints lag behind setText().
-        short = max((e.sizeHint().width() - e.width() for e in self._field_edits.values()),
-                    default=0)
-        want  = min(self.width() + short, max_w)
-        if want <= self.width():
-            return
-        # Grow symmetrically, then keep the window on screen.
-        g = self.geometry()
-        g.setLeft(g.left() - (want - g.width()) // 2)
-        g.setWidth(want)
-        frame = self.frameGeometry().width() - self.width()
-        if g.right() + frame > avail.right():
-            g.moveRight(avail.right() - frame)
-        if g.left() < avail.left():
-            g.moveLeft(avail.left())
-        self.setGeometry(g)
+        source.blockSignals(True)
+        if record:   # one undoable step in the HTML tab
+            cursor = source.textCursor()
+            cursor.select(cursor.SelectionType.Document)
+            cursor.insertText(html)
+        else:
+            source.setPlainText(html)
+        source.blockSignals(False)
+
+    def _on_preview_edited(self, field: str, html: str):
+        self._dirty.add(field)
+        self._set_source(field, html)
+
+    def _on_source_edited(self, field: str):
+        self._dirty.add(field)
+        self._views[field].set_content(self._sources[field].toPlainText(), record=True)
+
+    def _size_to_screen(self):
+        avail = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        self.resize(min(max(self.sizeHint().width(), 680), int(avail.width() * 0.9)),
+                    min(max(self.sizeHint().height(), int(avail.height() * 0.8)), avail.height()))
 
     # ── Workers ───────────────────────────────────────────────────────────
 
@@ -319,13 +360,17 @@ class PreviewDialog(QDialog):
             self._thumb_worker = ThumbnailLoader(self.images)
             self._thumb_worker.ready.connect(self._on_thumbnail)
             self._thumb_worker.start()
-        self._start_audio_worker()
+        if self._requests:
+            self._start_audio_worker()
 
     def _start_audio_worker(self):
         self._regen_btn.setEnabled(False)
-        self._audio_worker = AudioWorker(self.audio_text)
+        self._audio_failed = False
+        self._autoplay = True
+        self._audio_worker = AudioWorker(self._requests)
         self._audio_worker.ready.connect(self._on_audio_ready)
         self._audio_worker.error.connect(self._on_audio_error)
+        self._audio_worker.finished.connect(self._on_audio_done)
         self._audio_worker.start()
 
     def _on_thumbnail(self, idx: int, px: QPixmap, data: bytes):
@@ -337,14 +382,15 @@ class PreviewDialog(QDialog):
                                Qt.TransformationMode.SmoothTransformation)
             btn.setIcon(QIcon(scaled))
             btn.setIconSize(QSize(124, 96))
-        self._refresh_preview()
+            image = QImage.fromData(data)
+            if not image.isNull():
+                self._images[self._img_name(idx)] = image
+                for view in self._views.values():
+                    view.image_arrived(self._img_name(idx))
 
     def _on_img_clicked(self, idx: int):
         self._img_caption.setText(self.images[idx].get("description", "")
                                   if idx < len(self.images) else "No image selected")
-        for field, mapping in self.field_mapping.items():
-            if mapping == "Image":
-                self._field_dirty.discard(field)
         self._refresh_preview()
 
     def _on_img_context_menu(self, idx: int, pos):
@@ -362,86 +408,70 @@ class PreviewDialog(QDialog):
         QApplication.clipboard().setImage(img)
         self._status_lbl.setText("Image copied")
 
-    def _on_audio_ready(self, data: bytes):
-        self._discard_tmp_audio()
-        self._audio_data = data
+    def _on_audio_ready(self, language: str, text: str, data: bytes):
+        self._clips[(language, text)] = data
         self._play_btn.setEnabled(True)
-        self._regen_btn.setEnabled(True)
-        self._add_btn.setEnabled(True)
-        filename = _audio_filename_for(self.audio_text)
-        self._audio_lbl.setText(f"✓  {filename}")
-        self._audio_lbl.setStyleSheet("color: #888; font-size: 11px;")
-        self._refresh_preview()
-        self._sync_sound_tags()
-        self._on_play()  # auto-play when audio is ready
+        if self._autoplay:   # the first clip of each run plays by itself
+            self._autoplay = False
+            self._on_play()
 
     def _on_audio_error(self, msg: str):
-        self._regen_btn.setEnabled(True)
-        self._add_btn.setEnabled(True)
-        self._refresh_preview()
-        self._sync_sound_tags()
+        self._audio_failed = True
         self._audio_lbl.setText(f"⚠  {msg}")
         self._audio_lbl.setStyleSheet("color: #f48771; font-size: 11px;")
 
-    def _german_field_edit(self) -> QPlainTextEdit | None:
-        for field, mapping in self.field_mapping.items():
-            if mapping == "German word" and field in self._field_edits:
-                return self._field_edits[field]
-        return None
+    def _on_audio_done(self):
+        self._regen_btn.setEnabled(True)
+        self._add_btn.setEnabled(True)
+        if self._audio_failed:
+            return
+        names = [audio_filename(*request) for request in self._requests if request in self._clips]
+        self._audio_lbl.setText(f"✓  {names[0]}" if len(names) == 1 else f"✓  {len(names)} audio clips")
+        self._audio_lbl.setToolTip("\n".join(names))
+        self._audio_lbl.setStyleSheet("color: #888; font-size: 11px;")
 
     def _on_regenerate(self):
-        """Re-run TTS on the current text of the German word field (e.g. Front)."""
-        edit = self._german_field_edit()
-        text = spoken_german(edit.toPlainText()) if edit else self.audio_text
-        if not text:
-            return
-        self.audio_text = text
-        self._audio_data = None
         self._discard_tmp_audio()
+        self._clips.clear()
         self._play_btn.setEnabled(False)
         self._add_btn.setEnabled(False)  # re-enabled once the new audio arrives
         self._audio_lbl.setText("Generating audio…")
         self._audio_lbl.setStyleSheet("color: #888; font-size: 11px;")
         self._start_audio_worker()
 
-    def _sync_sound_tags(self):
-        """Point the [sound:…] tag of user-edited German word / Audio fields at the
-        current audio file, or drop the tag if there is no audio (non-edited fields
-        are handled by _refresh_preview)."""
-        tag = self._sound_tag()
-        for field, mapping in self.field_mapping.items():
-            if field in self._field_dirty and mapping in ("German word", "Audio"):
-                value = strip_sound_tags(self._field_text(field))
-                if mapping == "German word" and "<!-- pronunciation -->" in value:
-                    value = value.replace("<!-- pronunciation -->", "<!-- pronunciation -->" + tag)
-                else:
-                    value = " ".join(filter(None, [value, tag]))
-                self._set_field_text(field, value)
-
     # ── Audio playback ────────────────────────────────────────────────────
 
     def _on_play(self):
-        if not self._audio_data:
+        """The first clip of the note."""
+        for request in self._requests:
+            if request in self._clips:
+                self._play(audio_filename(*request))
+                return
+
+    def _play(self, filename: str):
+        data = next((data for request, data in self._clips.items()
+                     if audio_filename(*request) == filename), None)
+        if data is None:
             return
-        if self._tmp_audio is None:
+        if filename not in self._tmp_audio:
             fd, path = tempfile.mkstemp(suffix=".mp3")
-            os.write(fd, self._audio_data)
+            os.write(fd, data)
             os.close(fd)
-            self._tmp_audio = path
-        self._player.setSource(QUrl.fromLocalFile(self._tmp_audio))
+            self._tmp_audio[filename] = path
+        self._player.setSource(QUrl.fromLocalFile(self._tmp_audio[filename]))
         self._player.play()
 
     def _discard_tmp_audio(self):
         self._player.stop()
         self._player.setSource(QUrl())  # release the file handle before deleting
-        if self._tmp_audio and os.path.exists(self._tmp_audio):
+        for path in self._tmp_audio.values():
             try:
-                os.unlink(self._tmp_audio)
-            except Exception:
+                os.unlink(path)
+            except OSError:
                 pass
-        self._tmp_audio = None
+        self._tmp_audio.clear()
 
-    # ── Field preview ─────────────────────────────────────────────────────
+    # ── Fields ────────────────────────────────────────────────────────────
 
     def _selected_img_idx(self) -> int | None:
         if not self.images or not hasattr(self, "_img_group"):
@@ -449,65 +479,56 @@ class PreviewDialog(QDialog):
         cid = self._img_group.checkedId()
         return cid if 0 <= cid < len(self.images) else None
 
+    def _img_name(self, idx: int) -> str:
+        return f"dict_anki_glosbe_img_{self.images[idx]['id']}.jpg"
+
     def _img_ref(self) -> str:
         idx = self._selected_img_idx()
-        if idx is None:
-            return ""
-        return f'<img src="dict_anki_glosbe_img_{self.images[idx]["id"]}.jpg">'
+        return "" if idx is None else f'<img src="{self._img_name(idx)}">'
 
-    def _sound_tag(self) -> str:
-        return f"[sound:{_audio_filename_for(self.audio_text)}]" if self._audio_data else ""
-
-    def _field_value(self, mapping: str) -> str:
-        if mapping == "German word":
-            return (self.card["german_html"]
-                    .replace("<!-- pronunciation -->", "<!-- pronunciation -->" + self._sound_tag())
-                    .replace("<!-- declension -->", self.card["declension"]))
-        if mapping == "English translation":
-            return '<div style="text-align:center">' + self.card["english_html"] + "</div>"
-        if mapping == "Declension":
-            return self.card["declension"]
-        if mapping == "Image":
-            return self._img_ref()
-        if mapping == "Audio":
-            return self._sound_tag()
-        return ""
-
-    def _field_text(self, field: str) -> str:
-        edit = self._field_edits[field]
-        return edit.toPlainText() if isinstance(edit, QPlainTextEdit) else edit.text()
-
-    def _set_field_text(self, field: str, value: str):
-        edit = self._field_edits[field]
-        edit.blockSignals(True)
-        if isinstance(edit, QPlainTextEdit):
-            if edit.toPlainText() != value:
-                cursor = edit.textCursor()
-                cursor.select(cursor.SelectionType.Document)
-                cursor.insertText(value)
-            self._field_views[field].set_content(value, record=field in self._field_dirty)
-        else:
-            edit.setText(value)
-        edit.blockSignals(False)
-
-    def _on_field_edited(self, field: str):
-        self._field_dirty.add(field)
-        self._field_views[field].set_content(self._field_text(field), record=True)
-
-    def _on_preview_edited(self, field: str, html: str):
-        self._field_dirty.add(field)
-        edit = self._field_edits[field]
-        edit.blockSignals(True)
-        if edit.toPlainText() != html:
-            cursor = edit.textCursor()
-            cursor.select(cursor.SelectionType.Document)
-            cursor.insertText(html)
-        edit.blockSignals(False)
+    def fields(self) -> dict[str, str]:
+        """Field HTML: what the preview shows, edits included, is what Add sends."""
+        return {field: self._views[field].html() for field in self.templates}
 
     def _refresh_preview(self):
-        for field, mapping in self.field_mapping.items():
-            if field in self._field_edits and field not in self._field_dirty:
-                self._set_field_text(field, self._field_value(mapping))
+        """Fields from their templates; an edited field keeps the user's text and
+        only gets the newly chosen picture."""
+        image = self._img_ref()
+        for field, view in self._views.items():
+            if field not in self._dirty:
+                self._show(field, render_field(self.templates[field], self.card, image, self._sounds))
+                continue
+            wants_image = ("token", "Image") in parse_template(self.templates[field])
+            html = view.html()
+            if _GLOSBE_IMG_RE.search(html):
+                html = _GLOSBE_IMG_RE.sub(lambda _m: image, html, count=1)
+                html = _GLOSBE_IMG_RE.sub("", html)
+            elif wants_image and image and html:
+                html = self._insert_image(html, image)
+            self._show(field, html, record=True)
+
+    @staticmethod
+    def _insert_image(html: str, image: str) -> str:
+        """The picture at the end of an edited field, before the [+] link that stays last."""
+        soup = BeautifulSoup(html, "html.parser")
+        wrapper = soup.find()
+        picture = BeautifulSoup(image, "html.parser").img
+        link = wrapper.find("a", href=re.compile(r"^https://glosbe\.com"))
+        if link is None:
+            wrapper.append(picture)
+        else:
+            while link.parent is not wrapper:
+                link = link.parent
+            link.insert_before(picture)
+        return str(soup)
+
+    def _payload(self) -> dict[str, str]:
+        """fields(), minus [sound:…] tags whose clip isn't there (failed or still generating)."""
+        fields = self.fields()
+        for request, name in self._sounds.items():
+            if request not in self._clips:
+                fields = {field: html.replace(f"[sound:{name}]", "") for field, html in fields.items()}
+        return fields
 
     # ── Add ───────────────────────────────────────────────────────────────
 
@@ -515,44 +536,26 @@ class PreviewDialog(QDialog):
         self._add_btn.setEnabled(False)
         self._status_lbl.setText("Adding…")
         QApplication.processEvents()
-
-        needs_img = "Image" in self.field_mapping.values()
-        needs_audio = bool({"Audio", "German word"}.intersection(self.field_mapping.values()))
-
-        # Store image
-        if needs_img:
+        fields = self._payload()
+        content = "".join(fields.values())
+        try:
             idx = self._selected_img_idx()
-            if idx is not None:
+            if idx is not None and self._img_name(idx) in content:
                 raw = self._img_data[idx]
-                if raw is None:
+                if raw is None:   # thumbnail not loaded yet
+                    import requests as _r
                     try:
-                        import requests as _r
                         raw = _r.get(self.images[idx]["url"], timeout=5,
                                      headers={"User-Agent": "glosbe-anki/1.0"}).content
                     except Exception:
                         raw = None
-                if raw:
-                    img_filename = f"dict_anki_glosbe_img_{self.images[idx]['id']}.jpg"
-                    try:
-                        store_anki_media(img_filename, raw)
-                    except Exception as e:
-                        self._status_lbl.setText(f"Image store failed: {e}")
-                        self._add_btn.setEnabled(True)
-                        return
-
-        # Store audio
-        if needs_audio and self._audio_data:
-            audio_filename = _audio_filename_for(self.audio_text)
-            try:
-                store_anki_media(audio_filename, self._audio_data)
-            except Exception as e:
-                self._status_lbl.setText(f"Audio store failed: {e}")
-                self._add_btn.setEnabled(True)
-                return
-
-        # AnkiConnect stores field HTML verbatim; never escape the complete payload.
-        fields = {field: self._field_text(field) for field in self._field_edits}
-        try:
+                if not raw:
+                    raise RuntimeError("Couldn't download the image — choose it again or No image")
+                store_anki_media(self._img_name(idx), raw)
+            for request, data in self._clips.items():
+                if audio_filename(*request) in content:
+                    store_anki_media(audio_filename(*request), data)
+            # AnkiConnect stores field HTML verbatim; never escape the payload.
             anki("addNote", note={
                 "deckName":  self.deck,
                 "modelName": self.model,
@@ -576,5 +579,3 @@ class PreviewDialog(QDialog):
                 worker.wait()
         self._discard_tmp_audio()
         super().done(result)
-
-

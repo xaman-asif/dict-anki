@@ -132,6 +132,7 @@ def _parse_results(soup: BeautifulSoup, word: str) -> list[dict]:
             "english_examples": examples["en"],
             "url": GLOSBE_URL + quote(_text(headword) or word, safe=""),
             "declension": "",
+            "gender": gender,
         })
     return results
 
@@ -160,11 +161,13 @@ def _parse_declension(soup: BeautifulSoup) -> tuple[str, str]:
                 span = cell.get("colspan", "1")
                 span = span if span.isdigit() and 1 <= int(span) <= 12 else "1"
                 columns.append(f'<{cell.name} colspan="{span}" '
-                               f'style="border:1px solid #888;padding:5px;text-align:left">'
+                               f'style="border:1px solid #888;padding:5px;text-align:center">'
                                f'{_inline_html(cell).strip()}</{cell.name}>')
             rendered.append("<tr>" + "".join(columns) + "</tr>")
+        # Centred like the rest of the card: text-align does not move a table, so
+        # align="center" (Qt's preview) and auto margins (Anki) centre it.
         html = ('<details><summary style="cursor:pointer">Noun declension</summary>'
-                '<table style="border-collapse:collapse;margin-top:8px;font-size:0.9em">'
+                '<table align="center" style="border-collapse:collapse;margin:8px auto 0;font-size:0.9em">'
                 + "".join(rendered) + "</table></details>")
         return " | ".join(forms), html
     return "", ""

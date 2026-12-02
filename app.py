@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Glosbe → Anki main window and desktop entry point."""
 import difflib
+from html import escape
+import math
 import pathlib
 import re
 import struct
@@ -11,17 +13,21 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QDialog, QWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QLabel, QLineEdit, QPushButton, QListWidget, QListWidgetItem,
     QComboBox, QGroupBox, QSizePolicy, QFrame, QMenu, QStyledItemDelegate, QStyle,
+    QStyleOptionViewItem,
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QBuffer, QIODevice, QEvent
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QRect, QBuffer, QIODevice, QEvent
 from PyQt6.QtGui import (
     QPixmap, QIcon, QPainter, QFont, QBrush, QColor, QShortcut, QKeySequence, QTextDocument,
 )
 
-from cards import FIELD_HELP, FIELD_OPTIONS, card_pair, combine_meanings
+from cards import (
+    LEGACY_OPTIONS, TOKEN_HELP, card_pair, combine_meanings, field_audio, render_field, shown_fields,
+    upgrade_template,
+)
 from glosbe import fetch_search
 from integrations import anki, load_config, save_config
 from preview import PreviewDialog
-from widgets import ContentLabel, CopyableComboBox, plain_html, primary
+from widgets import ContentLabel, FitScrollArea, TemplateEdit, plain_html, primary
 
 APP_STYLE = """
     QMainWindow, QDialog, QWidget {
@@ -51,7 +57,7 @@ APP_STYLE = """
     }
     QListWidget::item { padding: 5px 8px; }
     QListWidget::item:selected { background-color: #094771; color: #ffffff; }
-    QLineEdit {
+    QLineEdit, QPlainTextEdit {
         border: 1px solid #3c3c3c;
         border-radius: 4px;
         padding: 4px 8px;
@@ -59,7 +65,7 @@ APP_STYLE = """
         color: #d4d4d4;
         font-size: 14px;
     }
-    QLineEdit:focus { border-color: #0078d4; }
+    QLineEdit:focus, QPlainTextEdit:focus { border-color: #0078d4; }
     QPushButton {
         border: 1px solid #3c3c3c;
         border-radius: 4px;
@@ -192,6 +198,19 @@ class SearchWorker(QThread):
             self.error.emit(str(exc))
 
 
+class AnkiLoader(QThread):
+    """Deck and note type names, fetched after the window is shown: an
+    unreachable AnkiConnect takes ~2 s per request to refuse on Windows."""
+    loaded = pyqtSignal(list, list)
+    failed = pyqtSignal(str)
+
+    def run(self):
+        try:
+            self.loaded.emit(sorted(anki("deckNames")), sorted(anki("modelNames")))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 def _make_section_header(title: str) -> QListWidgetItem:
     item = QListWidgetItem(f"  {title}")
     item.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -203,42 +222,169 @@ def _make_section_header(title: str) -> QListWidgetItem:
     return item
 
 
+_TEXT_MARGIN = 4   # QTextDocument's default margin; row labels use the same
+
+
+def _plain_selection(text: str) -> str:
+    """QLabel.selectedText() marks paragraphs, frames and table cells with
+    special characters; copy them as line breaks."""
+    for mark in ("\u2029", "\u2028", "\ufdd0", "\ufdd1"):
+        text = text.replace(mark, "\n")
+    return re.sub(r"\n{2,}", "\n", text.replace("\xa0", " ")).strip("\n")
+
+
+class _SelectableMeaning(QLabel):
+    """A result row's text, selectable with the mouse. Clicking still makes the
+    row current; Ctrl+C without a selection and right-click reach the list."""
+    def __init__(self, view: QListWidget, item: QListWidgetItem, parent: QWidget):
+        super().__init__(parent)
+        self._view = view
+        self._item = item
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setWordWrap(True)
+        self.setMargin(_TEXT_MARGIN)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.setCursor(Qt.CursorShape.IBeamCursor)
+        self.setStyleSheet("background: transparent;")   # row colours show through
+
+    def selected_plain_text(self) -> str:
+        return _plain_selection(self.selectedText())
+
+    def mousePressEvent(self, event):
+        # Keep the clicked row current without scrolling it under the cursor.
+        auto_scroll = self._view.hasAutoScroll()
+        self._view.setAutoScroll(False)
+        self._view.setCurrentItem(self._item)
+        self._view.setAutoScroll(auto_scroll)
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Copy):
+            # Plain text, not the dark theme's colours. No selection: row copy.
+            if self.hasSelectedText():
+                QApplication.clipboard().setText(self.selected_plain_text())
+            event.setAccepted(self.hasSelectedText())
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        event.ignore()   # the list's menu offers Copy for this selection
+
+
 class _MeaningDelegate(QStyledItemDelegate):
-    """Render rich meaning blocks while keeping QListWidget's native checkboxes."""
-    def _document(self, option, index):
-        document = QTextDocument()
-        document.setDefaultFont(option.font)
+    """Rich meaning rows with native checkboxes. Each row's text area is a
+    selectable label (persistent editor); paint() only draws text without one."""
+    @staticmethod
+    def _html(index) -> str:
         brush = index.data(Qt.ItemDataRole.ForegroundRole)
         color = brush.color().name() if brush else "#d4d4d4"
-        document.setHtml(f'<div style="color:{color}">{index.data(Qt.ItemDataRole.UserRole)["search_html"]}</div>')
-        document.setTextWidth(max(100, option.rect.width() - 36))
+        return f'<div style="color:{color}">{index.data(Qt.ItemDataRole.UserRole)["search_html"]}</div>'
+
+    def _text_rect(self, option, index, rect: QRect | None = None) -> QRect:
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.showDecorationSelected = True   # full text area, as for editors
+        if rect is not None:
+            opt.rect = rect
+        widget = option.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        return style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, widget)
+
+    def _document(self, option, index, width: int) -> QTextDocument:
+        document = QTextDocument()
+        document.setDocumentMargin(_TEXT_MARGIN)
+        document.setDefaultFont(option.font)
+        document.setHtml(self._html(index))
+        document.setTextWidth(width)
         return document
+
+    def createEditor(self, parent, option, index):
+        view = self.parent()
+        return _SelectableMeaning(view, view.itemFromIndex(index), parent)
+
+    def setEditorData(self, editor, index):
+        html = self._html(index)
+        if editor.text() != html:   # check-state changes must keep a selection
+            editor.setText(html)
+
+    def setModelData(self, editor, model, index):
+        pass   # display only
+
+    def eventFilter(self, obj, event):
+        # Labels are never edited: no commit/close on focus-out or Tab/Escape.
+        # (A close on focus-out makes Qt drop the next click on that row.)
+        if isinstance(obj, _SelectableMeaning):
+            return False
+        return super().eventFilter(obj, event)
+
+    def updateEditorGeometry(self, editor, option, index):
+        editor.setGeometry(self._text_rect(option, index))
 
     def paint(self, painter, option, index):
         if not index.data(Qt.ItemDataRole.UserRole):
             return super().paint(painter, option, index)
         self.initStyleOption(option, index)
-        document = self._document(option, index)
         option.text = ""
-        style = option.widget.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, option, painter, option.widget)
-        rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, option, option.widget)
+        widget = option.widget
+        widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, option, painter, widget)
+        if widget.indexWidget(index) is not None:
+            return
+        rect = self._text_rect(option, index)
         painter.save()
         painter.translate(rect.topLeft())
-        document.drawContents(painter)
+        self._document(option, index, rect.width()).drawContents(painter)
         painter.restore()
 
     def sizeHint(self, option, index):
         if not index.data(Qt.ItemDataRole.UserRole):
             return super().sizeHint(option, index)
-        self.initStyleOption(option, index)
-        size = self._document(option, index).size().toSize()
-        return QSize(size.width() + 36, size.height() + 12)
+        width = option.rect.width() or (option.widget.viewport().width() if option.widget else 400)
+        frame = QRect(0, 0, max(width, 160), 10_000)
+        text = self._text_rect(option, index, frame)
+        height = math.ceil(self._document(option, index, text.width()).size().height())
+        return QSize(frame.width(), height + frame.height() - text.height())
+
+
+class _ResultsList(QListWidget):
+    """Rows with a selectable label (a persistent editor) would otherwise skip
+    the delegate's checkbox handling (click, Space) and pull keyboard focus
+    into the label on every current-row change."""
+    def edit(self, index, trigger=None, event=None):
+        if trigger is None:   # public edit(index) slot
+            return super().edit(index)
+        if event is not None and index.isValid():
+            option = QStyleOptionViewItem()
+            self.initViewItemOption(option)
+            option.rect = self.visualRect(index)
+            if index == self.currentIndex():
+                option.state |= QStyle.StateFlag.State_HasFocus
+            if self.itemDelegate().editorEvent(event, self.model(), option, index):
+                self.update(index)
+                return True
+        if isinstance(self.indexWidget(index), _SelectableMeaning):
+            return False   # display only; keep focus where it is
+        return super().edit(index, trigger, event)
 
 
 def _row_copy_text(stored: dict) -> str:
     """Clipboard text includes the complete selected meaning block."""
     return f"{stored['german']} → {stored['english']}"
+
+
+_TEMPLATE_HINT = ("Type <b>@</b> to choose what this field gets. What you type between tokens "
+                  "appears between them: <b>@German word, @English word</b>; Enter starts a new line. "
+                  "<b>/@</b> hides content but @Audio after it still speaks it "
+                  "(<b>/@German Sentence @Audio</b> is sound only); <b>//</b> writes a /.")
+_TEMPLATE_FORMAT = 2   # 2: text between tokens kept as typed; before, each token began a line
+_WARNING_COLOR = "#d7ba7d"
+
+
+def _sample_lines(html: str) -> list[str]:
+    """A field's text lines for its hover sample; <details> as their summary, sounds as 🔊."""
+    html = re.sub(r"(?is)<details\b[^>]*>\s*<summary\b[^>]*>(.*?)</summary>.*?</details>", r"<div>\1</div>", html)
+    html = re.sub(r"\[sound:[^\]]*\]", "🔊", html)
+    return [line.strip() for line in plain_html(html).splitlines() if line.strip()]
 
 
 # ── Main Window ───────────────────────────────────────────────────────────────
@@ -247,10 +393,19 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.config        = load_config()
+        if self.config.get("template_format", 1) < _TEMPLATE_FORMAT:   # saved next time config is
+            for model_templates in self.config.get("templates", {}).values():
+                model_templates.update({field: upgrade_template(template)
+                                        for field, template in model_templates.items()})
+            self.config["template_format"] = _TEMPLATE_FORMAT
         self._search_data: dict = {}
         self._worker: SearchWorker | None = None
-        self.field_combos: dict[str, QComboBox] = {}
-        self._mapping_examples: dict[str, QLabel] = {}
+        self._anki_loader: AnkiLoader | None = None
+        self.field_edits: dict[str, TemplateEdit] = {}
+        self._field_labels: dict[str, QLabel] = {}
+        self._samples: dict[str, str] = {}   # each field's hover sample, as one line
+        self._shown_fields: set[str] | None = None   # None: card templates unknown
+        self._card_templates: dict = {}
 
         self._debounce = QTimer()
         self._debounce.setSingleShot(True)
@@ -258,6 +413,7 @@ class MainWindow(QMainWindow):
         self._debounce.timeout.connect(self._do_search)
 
         self._build_ui()
+        self._size_to_screen()
         self._populate_anki()
 
         QShortcut(QKeySequence.StandardKey.Find, self, activated=self._show_filter)
@@ -266,7 +422,9 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self):
         self.setWindowTitle("Glosbe → Anki")
-        self.setMinimumSize(580, 660)
+        # Width only: an explicit minimum height would override the layout's own
+        # minimum, letting a short window crush the field mapping rows.
+        self.setMinimumWidth(580)
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -286,7 +444,7 @@ class MainWindow(QMainWindow):
         self._word_label.setStyleSheet("font-weight: bold; color: #9cdcfe; margin-top: 2px;")
         vbox.addWidget(self._word_label)
 
-        self.results_list = QListWidget()
+        self.results_list = _ResultsList()
         self.results_list.setMinimumHeight(200)
         self.results_list.setAlternatingRowColors(True)
         self.results_list.setWordWrap(True)
@@ -316,21 +474,36 @@ class MainWindow(QMainWindow):
         af.setSpacing(8)
         af.setContentsMargins(12, 10, 12, 10)
 
-        self.deck_combo = CopyableComboBox()
-        self.deck_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.deck_combo = QComboBox()
+        self.model_combo = QComboBox()
+        for combo in (self.deck_combo, self.model_combo):
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            # Long deck names must not dictate the window width.
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(20)
         self.deck_combo.currentTextChanged.connect(self._refresh_btn)
-        af.addRow("Deck:", self.deck_combo)
-
-        self.model_combo = CopyableComboBox()
-        self.model_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.model_combo.currentTextChanged.connect(self._on_model_changed)
+        af.addRow("Deck:", self.deck_combo)
         af.addRow("Note type:", self.model_combo)
         vbox.addWidget(anki_box)
 
-        self.map_box  = QGroupBox("Field Mapping")
-        self.map_form = QFormLayout(self.map_box)
+        self.map_box = QGroupBox("Field Mapping")
+        map_layout = QVBoxLayout(self.map_box)
+        map_layout.setContentsMargins(12, 10, 12, 10)
+        # Note types can have many fields: scroll rather than squeeze the rows.
+        self._map_scroll = FitScrollArea(min_height=60)   # always ≥ 2 rows
+        self._map_scroll.setWidgetResizable(True)
+        self._map_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._map_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._map_scroll.setStyleSheet(
+            "#qt_scrollarea_viewport, #mapContent { background: transparent; }")
+        map_content = QWidget()
+        map_content.setObjectName("mapContent")
+        self.map_form = QFormLayout(map_content)
         self.map_form.setSpacing(8)
-        self.map_form.setContentsMargins(12, 10, 12, 10)
+        self.map_form.setContentsMargins(0, 0, 0, 0)
+        self._map_scroll.setWidget(map_content)
+        map_layout.addWidget(self._map_scroll)
         vbox.addWidget(self.map_box)
 
         sep = QFrame()
@@ -351,6 +524,13 @@ class MainWindow(QMainWindow):
         bot.addWidget(self.status_lbl, 1)
         bot.addWidget(self.preview_btn)
         vbox.addLayout(bot)
+
+    def _size_to_screen(self):
+        """Qt opens a window at most 2/3 of the screen tall: too short for the
+        results plus a note type with many fields."""
+        avail = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        self.resize(min(max(self.sizeHint().width(), 760), int(avail.width() * 0.9)),
+                    max(self.minimumSizeHint().height(), min(int(avail.height() * 0.85), 960)))
 
     # ── Results filter (Ctrl+F) ───────────────────────────────────────────
 
@@ -423,7 +603,16 @@ class MainWindow(QMainWindow):
         for it in ordered:
             lst.addItem(it)
         lst.blockSignals(False)
+        self._open_row_labels()   # moving rows closed them
         lst.scrollToTop()
+
+    def _open_row_labels(self):
+        """Selectable text for every meaning row."""
+        lst = self.results_list
+        for i in range(lst.count()):
+            item = lst.item(i)
+            if item.data(Qt.ItemDataRole.UserRole):
+                lst.openPersistentEditor(item)
 
     # ── Copy (right-click / Ctrl+C) ───────────────────────────────────────
 
@@ -431,6 +620,11 @@ class MainWindow(QMainWindow):
         checked = self._checked_items()
         item    = self.results_list.itemAt(pos)
         menu    = QMenu(self)
+        label   = self.results_list.itemWidget(item) if item is not None else None
+        if isinstance(label, _SelectableMeaning) and label.hasSelectedText():
+            selection = label.selected_plain_text()
+            menu.addAction("Copy").triggered.connect(lambda: QApplication.clipboard().setText(selection))
+            menu.addSeparator()
         copy_checked = menu.addAction(f"Copy checked ({len(checked)})" if checked else "Copy checked")
         copy_checked.setEnabled(bool(checked))
         copy_checked.triggered.connect(lambda: self._copy_rows(checked))
@@ -450,83 +644,93 @@ class MainWindow(QMainWindow):
 
     # ── Anki ──────────────────────────────────────────────────────────────
 
+    _ANKI_LOADING = "Loading decks and note types from Anki…"
+
     def _populate_anki(self):
-        try:
-            decks  = sorted(anki("deckNames"))
-            models = sorted(anki("modelNames"))
-        except Exception:
-            self._set_status("⚠  Anki not connected — open Anki and restart")
-            return
+        self._set_status(self._ANKI_LOADING)
+        self._anki_loader = AnkiLoader()
+        self._anki_loader.loaded.connect(self._on_anki_loaded)
+        self._anki_loader.failed.connect(
+            lambda _: self._set_status("⚠  Anki not connected — open Anki and restart"))
+        self._anki_loader.start()
 
-        saved_deck  = self.config.get("deck",  "")
-        saved_model = self.config.get("model", "")
-
-        self.deck_combo.blockSignals(True)
-        self.deck_combo.addItems(decks)
-        if saved_deck in decks:
-            self.deck_combo.setCurrentText(saved_deck)
-        self.deck_combo.blockSignals(False)
-
-        self.model_combo.blockSignals(True)
-        self.model_combo.addItems(models)
-        if saved_model in models:
-            self.model_combo.setCurrentText(saved_model)
-        self.model_combo.blockSignals(False)
-
+    def _on_anki_loaded(self, decks: list, models: list):
+        if self.status_lbl.text() == self._ANKI_LOADING:   # keep search status
+            self._set_status("")
+        for combo, names, saved in ((self.deck_combo, decks, self.config.get("deck", "")),
+                                    (self.model_combo, models, self.config.get("model", ""))):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(names)
+            if saved in names:
+                combo.setCurrentText(saved)
+            combo.blockSignals(False)
         self._on_model_changed(self.model_combo.currentText())
 
     def _on_model_changed(self, model: str):
         while self.map_form.rowCount():
             self.map_form.removeRow(0)
-        self.field_combos.clear()
-        self._mapping_examples.clear()
-        if not model:
-            return
-        try:
-            fields = anki("modelFieldNames", modelName=model)
-        except Exception:
-            return
-        saved = self.config.get("mappings", {}).get(model, {})
+        self.field_edits.clear()
+        self._field_labels.clear()
+        self._samples.clear()
+        fields, self._shown_fields, self._card_templates = [], None, {}
+        if model:
+            try:
+                fields = anki("modelFieldNames", modelName=model)
+            except Exception as exc:
+                self._set_status(f"⚠  Couldn't load the fields of '{model}': {exc}")
+            if fields:
+                try:   # to warn about fields no card displays, and the preview's field order
+                    self._card_templates = anki("modelTemplates", modelName=model)
+                    self._shown_fields = shown_fields(self._card_templates)
+                except Exception:
+                    pass
+        saved = self.config.get("templates", {}).get(model)
+        if saved is None:   # settings from before templates: one fixed option per field
+            saved = {field: LEGACY_OPTIONS.get(option, "")
+                     for field, option in self.config.get("mappings", {}).get(model, {}).items()}
         for field in fields:
-            combo = QComboBox()
-            combo.addItems(FIELD_OPTIONS)
-            for i, option in enumerate(FIELD_OPTIONS):
-                combo.setItemData(i, FIELD_HELP[option], Qt.ItemDataRole.ToolTipRole)
-            combo.setCurrentText(saved.get(field, "Skip"))
-            row = QWidget()
-            layout = QVBoxLayout(row)
-            layout.setContentsMargins(0, 0, 0, 0)
-            layout.setSpacing(3)
-            layout.addWidget(combo)
-            example = ContentLabel()
-            example.setTextFormat(Qt.TextFormat.PlainText)
-            example.setWordWrap(True)
-            example.setStyleSheet("font-size:11px;color:#aaa;")
-            layout.addWidget(example)
-            field_label = ContentLabel(field + ":")
+            edit = TemplateEdit(TOKEN_HELP)
+            edit.setText(saved.get(field, ""))
+            edit.setPlaceholderText("Skip · type @ to choose")
+            field_label = QLabel(field + ":")
             field_label.setTextFormat(Qt.TextFormat.PlainText)
-            self.map_form.addRow(field_label, row)
-            self.field_combos[field] = combo
-            self._mapping_examples[field] = example
-            combo.currentTextChanged.connect(self._update_mapping_examples)
-        self._update_mapping_examples()
+            self.map_form.addRow(field_label, edit)   # its sample shows on hover
+            self.field_edits[field] = edit
+            self._field_labels[field] = field_label
+            edit.textChanged.connect(self._refresh_btn)
+        self._refresh_btn()
 
-    def _update_mapping_examples(self):
+    def _not_shown(self, field: str) -> bool:
+        """No card template of the note type displays this field."""
+        return self._shown_fields is not None and field.casefold() not in self._shown_fields
+
+    def _update_samples(self):
         checked = self._checked_items()
         results = self._search_data.get("results", [])
         meanings = [item.data(Qt.ItemDataRole.UserRole) for item in checked]
         if not meanings and results:
             meanings = [card_pair(results[0])]
         card = combine_meanings(meanings) if meanings else None
-        for field, combo in self.field_combos.items():
-            mapping = combo.currentText()
-            example = FIELD_HELP[mapping]
-            if card and mapping == "German word":
-                example = plain_html(card["german_html"]).replace("\n", " · ") + " [sound:…]"
-            elif card and mapping == "English translation":
-                example = plain_html(card["english_html"]).replace("\n", " · ")
-            self._mapping_examples[field].setText(f"{field} ← {example}")
-            combo.setToolTip(FIELD_HELP[mapping])
+        for field, edit in self.field_edits.items():
+            template = edit.text()
+            if not template.strip():
+                lines = ["Skipped: this field stays empty"]
+            elif card:
+                sounds = {request: "…" for request in field_audio(template, card)}
+                lines = _sample_lines(render_field(template, card, "[picture]", sounds)) or ["(empty)"]
+            else:
+                lines = ["Search a word to see this field's content"]
+            warning = (f"⚠ No card of this note type shows {field}, so Anki won't display it."
+                       " Use a field the cards show." if self._not_shown(field) else "")
+            self._samples[field] = " · ".join(([warning] if warning else []) + lines)
+            tip = "<br>".join(escape(line) for line in lines)
+            if warning:
+                tip = f'<p style="color:{_WARNING_COLOR}">{escape(warning)}</p>' + tip
+            edit.setToolTip(f"{tip}<hr><small>{_TEMPLATE_HINT}</small>")
+            label = self._field_labels[field]
+            label.setStyleSheet(f"color:{_WARNING_COLOR};" if warning else "")
+            label.setToolTip(warning)
 
     # ── Live search ───────────────────────────────────────────────────────
 
@@ -593,6 +797,7 @@ class MainWindow(QMainWindow):
             item.setData(_ORDER_ROLE, i)
             item.setData(_COLOR_ROLE, item.data(Qt.ItemDataRole.ForegroundRole))
         self.results_list.blockSignals(False)
+        self._open_row_labels()
         if self._filter_edit.text().strip():   # filter typed while the search ran
             self._apply_filter()
         self._refresh_btn()
@@ -620,23 +825,27 @@ class MainWindow(QMainWindow):
         if not selected:
             return
 
-        deck    = self.deck_combo.currentText()
-        model   = self.model_combo.currentText()
-        mapping = {f: c.currentText() for f, c in self.field_combos.items()}
+        deck      = self.deck_combo.currentText()
+        model     = self.model_combo.currentText()
+        templates = {f: e.text().strip() for f, e in self.field_edits.items()}
+        if not any(templates.values()):   # the popup would be empty
+            self._set_status("Type @ in a Field Mapping box to choose what an Anki field gets")
+            return
 
         self.config["deck"]  = deck
         self.config["model"] = model
-        self.config.setdefault("mappings", {})[model] = mapping
+        self.config.setdefault("templates", {})[model] = templates
         save_config(self.config)
 
         dlg = PreviewDialog(
-            card         = combine_meanings(selected),
-            images       = self._search_data.get("images", []),
-            audio_text   = selected[0]["audio_text"],
-            deck         = deck,
-            model        = model,
-            field_mapping= mapping,
-            parent       = self,
+            card          = combine_meanings(selected),
+            images        = self._search_data.get("images", []),
+            deck          = deck,
+            model         = model,
+            templates     = templates,
+            hidden_fields = {f for f, t in templates.items() if t and self._not_shown(f)},
+            card_templates = self._card_templates,
+            parent        = self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._set_status(f"✓  Added card with {len(selected)} meaning(s) to '{deck}'")
@@ -650,13 +859,15 @@ class MainWindow(QMainWindow):
 
     def _refresh_btn(self):
         self.preview_btn.setEnabled(bool(self._checked_items()) and bool(self.deck_combo.currentText()))
-        self._update_mapping_examples()
+        self._update_samples()
 
     def _set_status(self, msg: str):
         self.status_lbl.setText(msg)
 
     def closeEvent(self, event):
         self._stop_workers()
+        if self._anki_loader is not None:
+            self._anki_loader.wait()
         super().closeEvent(event)
 
 
