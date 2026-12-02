@@ -6,9 +6,9 @@ with the desktop, detecting the OS automatically.
            + ~/.local/share/applications/dict-anki.desktop
            + ~/.local/share/icons/hicolor/256x256/apps/dict-anki.png
   Windows: dist\\dict-anki.exe
-           + "dict.cc → Anki" shortcut on the Desktop and in the Start Menu
+           + "Glosbe → Anki" shortcut on the Desktop and in the Start Menu
 
-Usage:  python build.py
+Usage:  python install.py
 
 The build runs under $PYTHON if set, else the project venv if present, else the
 interpreter running this script. Missing dependencies are pip-installed into it.
@@ -23,8 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 NAME = "dict-anki"
-DISPLAY_NAME = "dict.cc → Anki"
-COMMENT = "German flashcard creator using dict.cc"
+DISPLAY_NAME = "Glosbe → Anki"
+COMMENT = "German flashcard creator using Glosbe"
 
 
 def find_python(system: str) -> str:
