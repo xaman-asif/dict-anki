@@ -14,8 +14,10 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit, QTabWidget, QGroupBox, QSizePolicy, QScrollArea, QButtonGroup, QToolButton, QFrame, QMenu,
 )
 
-from cards import audio_filename, card_sides, field_audio, parse_template, render_field, speech
-from integrations import anki, store_anki_media, tts_audio
+from cards import SPOKEN, audio_filename, card_sides, clip_request, field_audio, parse_template, render_field
+from integrations import anki, save_config, store_anki_media
+from tts import token_voices
+from voice_settings import AudioWorker, VoiceSettingsDialog
 from widgets import AutoFitLabel, FieldView, primary
 
 _IMG_BTN_STYLE = """
@@ -33,6 +35,8 @@ _IMG_BTN_STYLE = """
     QToolButton:hover { border-color: #606060; }
 """
 _NOT_SHOWN = "not shown on any card"
+# The chosen Glosbe picture in field HTML. Pictures inside a typed card's text
+# (dict_anki_pic_…) are content and never swapped.
 _GLOSBE_IMG_RE = re.compile(r'<img\b[^>]*\bsrc="dict_anki_glosbe_img_[^"]*"[^>]*>')
 
 
@@ -71,34 +75,18 @@ class ThumbnailLoader(QThread):
                 pass
 
 
-class AudioWorker(QThread):
-    """gTTS for each (language, text) clip, one after another."""
-    ready = pyqtSignal(str, str, bytes)
-    error = pyqtSignal(str)
-
-    def __init__(self, requests: list[tuple[str, str]]):
-        super().__init__()
-        self.requests = requests
-
-    def run(self):
-        for language, text in self.requests:
-            if self.isInterruptionRequested():
-                return
-            data = tts_audio(text, language)
-            if data:
-                self.ready.emit(language, text, data)
-            else:
-                self.error.emit("gTTS failed — check internet connection")
-
-
 # ── Preview Dialog ────────────────────────────────────────────────────────────
 
 class PreviewDialog(QDialog):
     """A row per field: its name and template, an Edit / Preview tab (the HTML
     rendered, selectable and editable) and an HTML tab (its source). Add sends
-    exactly what they hold."""
+    exactly what they hold. Settings picks each spoken token's voice and speed,
+    kept in `config` ("tts") and saved when the dialog has the app's config.
+    A typed card's `card["media"]` (Insert form) are the pictures inside its
+    text: shown, and stored on Add if still in a field."""
     def __init__(self, card: dict, images: list[dict], deck: str, model: str,
-                 templates: dict[str, str], hidden_fields=(), card_templates=None, parent=None):
+                 templates: dict[str, str], hidden_fields=(), card_templates=None,
+                 config: dict | None = None, parent=None):
         super().__init__(parent)
         self.card          = card
         self.images        = images
@@ -107,16 +95,21 @@ class PreviewDialog(QDialog):
         self.templates     = {field: t for field, t in templates.items() if t.strip()}   # "" = skip
         self.hidden_fields = set(hidden_fields)   # fields no card template displays
         self.card_templates = card_templates or {}  # the note type's, for the card's field order
+        self._persist      = config is not None     # Settings saves the app's config
+        self.config        = config if config is not None else {}
+        self._voices       = token_voices(self.config.get("tts", {}), SPOKEN)   # token → (voice, speed)
 
-        # The word's pronunciation first: it is generated first and plays by itself.
-        word = speech(card, "German word")
-        self._requests = sorted(dict.fromkeys(
-            request for template in self.templates.values() for request in field_audio(template, card)),
-            key=lambda request: request != word)
-        self._clips:     dict[tuple[str, str], bytes] = {}
+        self._requests = self._clip_requests()        # (voice, text, speed) of each clip
+        self._clips:     dict[tuple[str, str, int], bytes] = {}
         # Clip names don't depend on the audio: [sound:…] tags are there from the start.
         self._sounds = {request: audio_filename(*request) for request in self._requests}
         self._images:    dict[str, QImage] = {}   # picture name → image, for every view
+        # Pictures inside a typed card's text (the Insert form's rich text): name → bytes.
+        self._media: dict[str, bytes] = dict(card.get("media") or {})
+        for name, data in self._media.items():
+            image = QImage.fromData(data)
+            if not image.isNull():
+                self._images[name] = image
         self._views:     dict[str, FieldView] = {}       # Edit / Preview tab of each field
         self._sources:   dict[str, QPlainTextEdit] = {}  # HTML tab of each field
         self._dirty:     set[str] = set()         # fields the user edited
@@ -223,12 +216,18 @@ class PreviewDialog(QDialog):
         self._regen_btn.setToolTip("Generate the audio again")
         self._regen_btn.setEnabled(False)
         self._regen_btn.clicked.connect(self._on_regenerate)
+        self._settings_btn = QPushButton("⚙  Settings")
+        self._settings_btn.setMinimumHeight(30)
+        self._settings_btn.setToolTip("Choose and preview the voice for each kind of content")
+        self._settings_btn.clicked.connect(self._on_settings)
         self._audio_lbl = QLabel("Generating audio…" if self._requests
                                  else "No @Audio in Field Mapping")
         self._audio_lbl.setStyleSheet("color: #888; font-size: 11px;")
         audio_row.addWidget(self._play_btn)
         audio_row.addSpacing(6)
         audio_row.addWidget(self._regen_btn)
+        audio_row.addSpacing(6)
+        audio_row.addWidget(self._settings_btn)
         audio_row.addSpacing(8)
         audio_row.addWidget(self._audio_lbl)
         audio_row.addStretch()
@@ -280,6 +279,14 @@ class PreviewDialog(QDialog):
         bot.addSpacing(6)
         bot.addWidget(self._add_btn)
         vbox.addLayout(bot)
+
+    def _clip_requests(self) -> list[tuple[str, str, int]]:
+        """Every clip the templates need, in their voices; the word's pronunciation
+        first: it is generated first and plays by itself."""
+        word = clip_request(self.card, "German word", self._voices)
+        return sorted(dict.fromkeys(request for template in self.templates.values()
+                                    for request in field_audio(template, self.card, self._voices)),
+                      key=lambda request: request != word)
 
     def _card_order(self) -> tuple[list[str], list[str], list[str], list[str]]:
         """Fields on the first card's front, those its back adds, those only other
@@ -363,15 +370,32 @@ class PreviewDialog(QDialog):
         if self._requests:
             self._start_audio_worker()
 
-    def _start_audio_worker(self):
+    def _start_audio_worker(self, requests: list[tuple[str, str, int]] | None = None):
+        """Clips for `requests` (all the card's by default), in the chosen voices."""
+        self._stop_audio_worker()
         self._regen_btn.setEnabled(False)
         self._audio_failed = False
         self._autoplay = True
-        self._audio_worker = AudioWorker(self._requests)
+        self._audio_worker = AudioWorker(self._requests if requests is None else requests)
         self._audio_worker.ready.connect(self._on_audio_ready)
         self._audio_worker.error.connect(self._on_audio_error)
+        self._audio_worker.progress.connect(self._on_audio_progress)
         self._audio_worker.finished.connect(self._on_audio_done)
         self._audio_worker.start()
+
+    def _stop_audio_worker(self):
+        """A run still making clips stops; what it sends next is not wanted."""
+        worker = self._audio_worker
+        if worker is None:
+            return
+        for signal in (worker.ready, worker.error, worker.progress, worker.finished):
+            try:
+                signal.disconnect()
+            except TypeError:   # nothing connected
+                pass
+        if worker.isRunning():
+            worker.requestInterruption()
+            worker.wait()
 
     def _on_thumbnail(self, idx: int, px: QPixmap, data: bytes):
         if idx < len(self._img_btns):
@@ -408,8 +432,8 @@ class PreviewDialog(QDialog):
         QApplication.clipboard().setImage(img)
         self._status_lbl.setText("Image copied")
 
-    def _on_audio_ready(self, language: str, text: str, data: bytes):
-        self._clips[(language, text)] = data
+    def _on_audio_ready(self, voice: str, text: str, speed: int, data: bytes):
+        self._clips[(voice, text, speed)] = data
         self._play_btn.setEnabled(True)
         if self._autoplay:   # the first clip of each run plays by itself
             self._autoplay = False
@@ -418,7 +442,12 @@ class PreviewDialog(QDialog):
     def _on_audio_error(self, msg: str):
         self._audio_failed = True
         self._audio_lbl.setText(f"⚠  {msg}")
+        self._audio_lbl.setToolTip("Regenerate tries again; Settings picks another voice")
         self._audio_lbl.setStyleSheet("color: #f48771; font-size: 11px;")
+
+    def _on_audio_progress(self, voice: str, percent: int):
+        if not self._audio_failed:
+            self._audio_lbl.setText(f"Downloading the Piper voice (once)… {percent}%")
 
     def _on_audio_done(self):
         self._regen_btn.setEnabled(True)
@@ -439,6 +468,53 @@ class PreviewDialog(QDialog):
         self._audio_lbl.setStyleSheet("color: #888; font-size: 11px;")
         self._start_audio_worker()
 
+    def _on_settings(self):
+        """Voices for the spoken tokens. Saved ones stay chosen until changed; the
+        card's clips in a new voice are made, or taken from the previews heard."""
+        # The card's clips so far: ▶ Preview of a voice the card has plays it without a new call.
+        dialog = VoiceSettingsDialog(self.card, self.config.get("tts", {}), clips=self._clips, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.config["tts"] = dialog.settings()
+        if self._persist:
+            save_config(self.config)
+        self._set_voices(token_voices(self.config["tts"], SPOKEN), dialog.clips)
+
+    def _set_voices(self, voices: dict[str, tuple[str, int]], previews: dict[tuple[str, str, int], bytes]):
+        renames = {}   # sound tag → the tag of the same content in its new voice
+        for token in SPOKEN:
+            old, new = clip_request(self.card, token, self._voices), clip_request(self.card, token, voices)
+            if old != new and old[1]:
+                renames[f"[sound:{audio_filename(*old)}]"] = f"[sound:{audio_filename(*new)}]"
+        if not renames:
+            self._voices = voices
+            return
+        self._stop_audio_worker()
+        self._voices = voices
+        self._requests = self._clip_requests()
+        self._sounds = {request: audio_filename(*request) for request in self._requests}
+        self._clips = {request: data for request, data in {**self._clips, **previews}.items()
+                       if request in self._sounds}
+        for field, view in self._views.items():
+            if field not in self._dirty:
+                self._show(field, self._rendered(field))
+                continue
+            html = view.html()
+            for old, new in renames.items():
+                html = html.replace(old, new)
+            if html != view.html():
+                self._show(field, html, record=True)
+        missing = [request for request in self._requests if request not in self._clips]
+        self._play_btn.setEnabled(bool(self._clips))
+        if missing:
+            self._add_btn.setEnabled(False)   # re-enabled once the new audio arrives
+            self._audio_lbl.setText("Generating audio…")
+            self._audio_lbl.setStyleSheet("color: #888; font-size: 11px;")
+            self._start_audio_worker(missing)
+        else:
+            self._audio_failed = False
+            self._on_audio_done()
+
     # ── Audio playback ────────────────────────────────────────────────────
 
     def _on_play(self):
@@ -454,7 +530,7 @@ class PreviewDialog(QDialog):
         if data is None:
             return
         if filename not in self._tmp_audio:
-            fd, path = tempfile.mkstemp(suffix=".mp3")
+            fd, path = tempfile.mkstemp(suffix=os.path.splitext(filename)[1])
             os.write(fd, data)
             os.close(fd)
             self._tmp_audio[filename] = path
@@ -490,13 +566,16 @@ class PreviewDialog(QDialog):
         """Field HTML: what the preview shows, edits included, is what Add sends."""
         return {field: self._views[field].html() for field in self.templates}
 
+    def _rendered(self, field: str) -> str:
+        return render_field(self.templates[field], self.card, self._img_ref(), self._sounds, self._voices)
+
     def _refresh_preview(self):
         """Fields from their templates; an edited field keeps the user's text and
         only gets the newly chosen picture."""
         image = self._img_ref()
         for field, view in self._views.items():
             if field not in self._dirty:
-                self._show(field, render_field(self.templates[field], self.card, image, self._sounds))
+                self._show(field, self._rendered(field))
                 continue
             wants_image = ("token", "Image") in parse_template(self.templates[field])
             html = view.html()
@@ -552,6 +631,9 @@ class PreviewDialog(QDialog):
                 if not raw:
                     raise RuntimeError("Couldn't download the image — choose it again or No image")
                 store_anki_media(self._img_name(idx), raw)
+            for name, data in self._media.items():
+                if name in content:   # still in a field after edits
+                    store_anki_media(name, data)
             for request, data in self._clips.items():
                 if audio_filename(*request) in content:
                     store_anki_media(audio_filename(*request), data)
@@ -572,10 +654,11 @@ class PreviewDialog(QDialog):
     # ── Cleanup ───────────────────────────────────────────────────────────
 
     def done(self, result):
-        for worker in (self._thumb_worker, self._audio_worker):
-            if worker and worker.isRunning():
-                worker.requestInterruption()
-                worker.quit()
-                worker.wait()
+        self._stop_audio_worker()
+        worker = self._thumb_worker
+        if worker and worker.isRunning():
+            worker.requestInterruption()
+            worker.quit()
+            worker.wait()
         self._discard_tmp_audio()
         super().done(result)

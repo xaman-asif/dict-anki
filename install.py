@@ -40,7 +40,7 @@ def run(*cmd, **kw):
 
 
 def ensure_deps(py: str):
-    probe = "import PyQt6, requests, bs4, gtts, PyInstaller"
+    probe = "import PyQt6, requests, bs4, gtts, edge_tts, piper_tts, PyInstaller"
     if subprocess.run([py, "-c", probe], capture_output=True).returncode != 0:
         run(py, "-m", "pip", "install", "-r", "requirements.txt", "pyinstaller")
 
@@ -62,9 +62,18 @@ def render_icon(py: str, system: str) -> Path:
     return out
 
 
+def piper_data(py: str) -> str:
+    """--add-data for Piper's espeak-ng phoneme data: data files PyInstaller leaves
+    out unless asked (only these; the package's other languages' data isn't needed)."""
+    code = "import pathlib, piper_tts; print(pathlib.Path(piper_tts.__file__).parent / 'espeak-ng-data')"
+    src = subprocess.run([py, "-c", code], capture_output=True, text=True, check=True).stdout.strip()
+    return f"{src}{os.pathsep}piper_tts/espeak-ng-data"
+
+
 def build_exe(py: str, system: str, icon: Path) -> Path:
     cmd = [py, "-m", "PyInstaller", "--noconfirm", "--clean",
            "--name", NAME, "--windowed", "--onefile",
+           "--add-data", piper_data(py),
            "--specpath", "build"]  # keep the generated .spec out of the project root
     if system == "Windows":
         cmd += ["--icon", icon]  # ELF binaries have no embedded icon

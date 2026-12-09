@@ -2,8 +2,10 @@
 
 PyQt6 desktop app: search German words on Glosbe, select meanings, choose what
 each Anki field gets with **@token templates**, check the HTML preview, optionally
-choose an image, generate German/English pronunciation with gTTS, then add
-**one Anki note containing all selected meanings** through AnkiConnect.
+choose an image, generate German/English pronunciation in the voice chosen for
+each kind of content (Google, Microsoft Edge or offline Piper), then add **one
+Anki note containing all selected meanings** through AnkiConnect. **Insert**
+makes a note from text typed in a form instead.
 No dict.cc requests or dependencies remain.
 
 ## Start here for future changes
@@ -26,7 +28,12 @@ No dict.cc requests or dependencies remain.
 5. Do not create/delete real Anki notes for tests. Use mocks or read-only
    `canAddNotes`. Do not rebuild/install unless requested; source edits do not
    update an already-built executable. Live checks must not write the user's
-   config (patch `app.save_config`) or play sound.
+   config (patch `app.save_config` and `preview.save_config`, or pass a copy) or
+   play sound (patch `QMediaPlayer.play`), and must not set the system clipboard
+   (offscreen tests have a clipboard of their own; live ones would replace the
+   user's): test the Insert form's paste offscreen (or call
+   `insertFromMimeData` with a `QMimeData`), open files live. Patch
+   `rich_text.requests.get` where a paste could download a picture.
 6. Working-tree files are CRLF on Windows (Git stores LF). Keep them CRLF: Git
    Bash `sed -i` and some editors write LF.
 
@@ -36,9 +43,13 @@ No dict.cc requests or dependencies remain.
 |---|---|
 | `app.py` | Main search window, selection, fuzzy filter/copy, field templates, icon, entry point |
 | `glosbe.py` | Glosbe dictionary/grammar requests, parsing, noun forms and gender, image metadata |
-| `cards.py` | Qt-free card assembly, @token templates → field HTML, gender colours, audio requests |
-| `integrations.py` | AnkiConnect, config persistence, gTTS |
-| `preview.py` | Preview popup (a row per field: Edit / Preview and HTML tabs), optional image picker, thumbnail/audio workers, media/note submission |
+| `cards.py` | Qt-free card assembly, @token templates → field HTML, gender colours, audio requests and clip names |
+| `integrations.py` | AnkiConnect, config persistence |
+| `tts.py` | Qt-free text-to-speech: voice catalogue, speeds, Google/Edge/Piper synthesis, Piper voice downloads |
+| `voice_settings.py` | `AudioWorker` (clips in a QThread) and the preview's voice **Settings** dialog |
+| `insert_form.py` | **Insert** form: an input per @variable of the Field Mapping, each with a Rich text switch (on by default); @Image one rich line of picture chips |
+| `rich_text.py` | The Insert form's rich text editor on `QTextEdit`: paste keeping source formatting, pictures (media), card HTML export |
+| `preview.py` | Preview popup (a row per field: Edit / Preview and HTML tabs), optional image picker, thumbnail/audio workers, voice settings, media/note submission |
 | `widgets.py` | Shared Qt widgets: `TemplateEdit` (multi-line template box, @ list), `FieldView` (a field's editable rendered HTML), labels, HTML/text helpers |
 | `test_glosbe.py` | Offline assert-based regression checks; HTTP/Anki writes mocked |
 | `install.py` | PyInstaller build and Linux/Windows desktop registration |
@@ -70,6 +81,10 @@ Windows uses `venv\Scripts\python.exe` instead of `venv/bin/python`.
   installs missing requirements and PyInstaller.
 - PyInstaller produces `dist/dict-anki` or `dist\dict-anki.exe` with
   `--onefile --windowed`. Rebuild after source changes. Cross-compiling unsupported.
+- PyInstaller leaves package data out: `install.py` adds Piper's
+  `piper_tts/espeak-ng-data` (its phoneme data) with `--add-data`, and only
+  that folder (the package's Hebrew/Arabic/Lithuanian data isn't needed).
+  onnxruntime and numpy (Piper) make the executable larger.
 - Linux desktop entry: `~/.local/share/applications/dict-anki.desktop`, pointing
   to `dist/dict-anki`. Windows shortcuts: **Glosbe → Anki**, Desktop/Start Menu.
 - Windows shortcuts are saved under an ASCII temporary name, then moved into
@@ -177,6 +192,101 @@ Windows uses `venv\Scripts\python.exe` instead of `venv/bin/python`.
 - Preview with every template empty shows a status hint, not an empty popup.
   Config saves when popup opens. The note type's card templates (read on model
   change) go to the popup for its row order; `{}` if AnkiConnect couldn't give them.
+- **Insert** (left of Preview, by user request; enabled once a deck is listed)
+  opens the Insert form below for a card typed by hand. `_preview_setup()`
+  (templates, empty-mapping hint, config save) and `_show_preview()` (the popup)
+  serve both buttons.
+
+## Insert form — `insert_form.py`
+
+- By user request: an input for each @variable the Field Mapping's templates
+  use (`cards.tokens_used()`: shown or `/@`, in order of first use), built when
+  the form opens. German word and Link are one line; sentences, English word and
+  Declension take a line per item. **@Audio has no row** (user request: no
+  label, no description): it speaks the variable before it, as always, in the
+  voice and speed saved in Settings.
+- **Rich text switch** (user request) under each text input's name, all but
+  Link, **on by default** (user request; Ctrl+Shift+V still pastes plain): the
+  input is a rich text editor (`TextInput.rich`, a `rich_text.RichTextEdit`);
+  off, it is a plain text editor. Per input and per form, not saved. Switching
+  keeps the text: off drops formatting and pictures, which come back if
+  switched on again with the text unchanged. The German word and English word
+  start bold (their plain look).
+- **One format bar, above the input being typed in** (user request: not above
+  every field): Bold, Italic, Underline, Strikethrough, text colour, highlight,
+  🖼 picture from a file, clear formatting; Ctrl+B/I/U. `TextInput._on_focus`
+  (on `QApplication.focusChanged`) shows it while that input's rich editor has
+  focus; focus elsewhere in the form (another input, Link) hides it, focus
+  outside the inputs (Preview, another window) leaves it as it is. The rows
+  below move down by the bar's height while it shows.
+- **@Image is always rich text and one line** (user request: a text field
+  that takes pictures, no switch, no bigger than a line): each picture shows
+  as a chip, a mini thumbnail with its title (the file or URL name, "Pasted
+  picture" for a clipboard picture) in `RichTextEdit(compact=True)`; no format
+  bar, a 🖼 button beside it instead. 40 px high, growing a line at a time to
+  120 when its chips and text wrap (`_fit_height`). The card still gets the
+  picture itself. Any rich input takes pictures too (user request).
+- In rich text, Enter starts a new item (sentence, meaning…), Shift+Enter a line
+  break within one. `TextInput.value()` is an item of HTML per line: a
+  paragraph, a list or a table.
+- An empty Link input is the German word's Glosbe page (singular, without the
+  article; from the word's text). With nothing typed and no picture, Preview
+  shows a hint.
+- **Preview** builds the card with `cards.manual_card(values, rich)` (same keys
+  and HTML as `combine_meanings()`; plain text escaped, the word and meanings
+  bold; inputs in `rich` used as their HTML, nothing forced; @Image's content is
+  `image_html`, which @Image renders when no Glosbe picture is given; @Audio and
+  the title use the text without formatting; a der/die/das word gets its gender
+  colour; "New card" as the popup title without a word). `card["media"]` holds
+  the pictures the values show. It calls `open_preview(card, parent)`: the
+  usual popup with no Glosbe pictures to choose. The form closes once the note
+  is added and otherwise keeps what was typed.
+- The popup shows `card["media"]` pictures from memory and Add stores those
+  still in a field (an edit may remove one). Their names, `dict_anki_pic_…`,
+  never match `_GLOSBE_IMG_RE`, so choosing a Glosbe picture never swaps them.
+
+## Rich text editor — `rich_text.py`
+
+- Built on Qt's `QTextEdit` (no web view, no extra library: user's choice of
+  "option 1"). **Pasting keeps the source's formatting** (user request): fonts,
+  sizes (px/pt/keywords, headings), text colours, highlights, bold, italic,
+  underline, strikethrough, overline, sub/superscript, small caps/case,
+  links, lists (nested, ul/ol styles), tables (borders, padding, spans, cell
+  backgrounds) and pictures. Not kept: page layout (columns, floats, block
+  margins/alignment; the card's layout applies). **Ctrl+Shift+V** (also in the
+  context menu after Paste) pastes plain text in the format where it goes.
+- **A pasted page's own colours go** (beyond the request, to avoid white boxes
+  and dark-on-dark text on night-mode cards): the text colour most of the pasted
+  text has and the background behind most of it are dropped when that colour
+  is neutral (grey, black or white). A coloured word, a coloured highlight and
+  link colours stay. Copies from these editors (`application/x-dict-anki-rich`)
+  keep all their colours.
+- Links stay only to http(s) and mailto; others lose the link and Qt's default
+  blue underline.
+- **Pictures** pasted (clipboard picture: JPEG q90, PNG if transparent; "Copy
+  image" in a browser uses the clipboard's picture, not a download), dropped,
+  copied as files in the file manager, or opened with 🖼 go into `Pictures`
+  (shared by the form's inputs): `dict_anki_pic_{SHA-1 of the bytes, 16 hex}.{ext}`,
+  PNG/JPEG/GIF/WebP/BMP as they are, other formats Qt reads as PNG. Pictures
+  in pasted HTML come from `data:` URLs, local files (programs' temporary
+  copies) or are **downloaded** (synchronously, wait cursor; at most 12 per
+  paste, 15 s in all, 15 MB each). Relative or failed ones are dropped with a
+  red note under the input; 1-pixel placeholders are dropped silently. Once
+  in, pictures load only from `Pictures`.
+- **Display-only adjustments** (the editor is dark, #3c3c3c): text that can't be
+  read there (dark colours, the editor's light text on a light highlight) shows
+  lighter or darker; the card's real colour is kept in a user format property
+  (`_CARD_COLOR`). Pictures show at most 320×200, or as 20 px chips centred
+  on the line in a compact editor (`RichTextEdit.picture_format()`, chips drawn
+  by `_chip_image()` from `Pictures.titles`); their card size is kept
+  (`_CARD_WIDTH/_CARD_HEIGHT`, 0 = natural). Copying out of the editor gives
+  the card version.
+- `card_items(document)` is the export: compact inline HTML per paragraph
+  (neighbouring runs with the same style share a `<span>`), `<ul>/<ol>` and
+  `<table>` items; `items_html()` reads them back (switch restore).
+  `cards.join_lines()` joins items with `<br>` except beside lists/tables;
+  `cards.BLOCK_ITEM` tells them apart, and in sentences such an item is a
+  `<div>`, not a `<p>`.
 
 ## Card assembly and field templates — `cards.py`
 
@@ -262,11 +372,14 @@ request), e.g. before a token: `//@German word`; a lone `/` elsewhere is text.
 - Qt has no `<details>`: each becomes a ▸/▾ link that opens/closes it (closed
   first, as in Anki); `[sound:…]` becomes a 🔊 link that plays that clip. After an
   edit, `_edited_html()` rebuilds the field from Qt's document: each section from
-  its header link to a named `section-end:N` anchor (+ zero-width space, which
+  its header link to a named `section-end:N` anchor (put in the section's last
+  `p`, `td`, `th` or `li`, so a list that ends it stays inside; + zero-width space, which
   Qt keeps) goes back into its `<details>`, a collapsed section keeps its hidden
   content, 🔊 links become sound tags again, stray markers go, and the result is
   wrapped in the black centred div. Qt rewrites edited markup (`<p align>`,
   `<span style>`); Anki shows it the same.
+- A picture wider than 440 px shows 440 px wide in a view (display only; the
+  field HTML keeps it as it is).
 - `setHtml()` clears Qt's undo stack, so each view keeps field-HTML snapshots:
   Ctrl+Z/Ctrl+Y and the context menu's Undo/Redo walk them. Toggling a section is
   not an edit.
@@ -284,12 +397,11 @@ request), e.g. before a token: `//@German word`; a lone `/` elsewhere is text.
   Select a thumbnail to include it; choose **No image** again to remove it.
   Right-click loaded thumbnail: **Copy**. Images and TTS load in separate QThreads.
 - The fixed-height thumbnail strip never stretches; the preview takes the space.
-- One `AudioWorker` generates every clip the templates need, German word first.
-  The first clip of each run plays by itself; **Play** plays the first clip.
-  Filename = SHA-1 of the spoken text in five eight-character groups,
-  `google-{8}-{8}-{8}-{8}-{8}.mp3` (HyperTTS convention); non-German clips hash
-  `"{lang}:{text}"`. **Regenerate** makes all
-  clips again; Add is disabled meanwhile.
+- One `AudioWorker` generates every clip the templates need, in each token's
+  chosen voice, German word first. The first clip of each run plays by itself;
+  **Play** plays the first clip. **Regenerate** makes all clips again; Add is
+  disabled meanwhile. **⚙ Settings** (beside Regenerate) picks the voices and
+  speeds: see Voices below. A clip request is `(voice, text, speed)`.
 - `[+]` opens matching HTTPS Glosbe page through OS browser. Other URL schemes
   and hosts are not opened by preview link handler.
 - Closing popup stops/joins workers and releases temporary audio files.
@@ -307,13 +419,64 @@ request), e.g. before a token: `//@German word`; a lone `/` elsewhere is text.
   `@Image`, no image upload. A chosen image that cannot be downloaded stops Add.
 - `note.fields` receives the rendered HTML verbatim, never double-escaped.
 - Config: `~/.dict_anki.json`: last `deck`/`model`, per-model field `templates`,
-  `template_format`, and legacy one-option `mappings` (read only, for
-  conversion). Keep legacy filename so existing user settings continue loading.
-  Written as UTF-8; files from older Windows builds (ANSI code page, e.g. cp1252
-  `ö`) are read through a locale-encoding fallback.
-- All pronunciation comes from gTTS: `lang="de"` for German tokens, `"en"`
-  (Google's default English voice) for English ones, by user request. Replace
-  ` | ` with `, ` when speaking singular/plural.
+  `template_format`, `tts` (`voices`, `speeds`: see Voices) and legacy
+  one-option `mappings` (read only, for conversion). Keep legacy filename so
+  existing user settings continue loading. Written as UTF-8; files from older
+  Windows builds (ANSI code page, e.g. cp1252 `ö`) are read through a
+  locale-encoding fallback. The main window passes its config dict to the
+  preview, which saves it when voice Settings are saved.
+
+## Voices — `tts.py`, `voice_settings.py`
+
+- By user request, **⚙ Settings beside Regenerate** picks an engine, voice and
+  speed for each spoken token (`cards.SPOKEN`: German word and German Sentence
+  speak German, English word and English Sentence English). Choices persist in
+  `config["tts"]["voices"]` and `["speeds"]` until changed (Save; Cancel keeps
+  the saved ones). `tts.token_voices()` gives `{token: (voice, speed)}`, dropping
+  unknown voices (an old `azure/…` one) and voices of the other language; such
+  tokens use `cards.DEFAULT_VOICES`, Google's `google/de` and `google/en` at
+  normal speed (the only voices before Settings).
+- Speed is a percentage of normal (`tts.speeds()`, by user request): Edge and
+  Piper offer 0.5×–2× (50, 60 … 200; Edge `rate="-20%"`, Piper `length_scale`
+  = the voice's / speed), Google only Normal or Slow (`slow=True`, stored as
+  50). Changing engine keeps the nearest speed the new one offers. Edge pads a
+  short word to a minimum length, so its speed shows on sentences.
+- Voice ids are `engine/name`; `tts.VOICES` is a fixed catalogue. Azure Speech
+  was removed by user request.
+  - `google`: gTTS. `google/en-co.uk` etc. pass gTTS's `tld` (accent).
+  - `edge`: Microsoft Edge's Read Aloud neural voices via `edge-tts`. Free, no
+    key, but an unofficial use of Microsoft's service that could stop working.
+    German voices are Tanja and Christoph only (Germany; user request: no
+    Austrian or Swiss). Katja, Conrad, Amala, Killian, Seraphina and Florian
+    (listed on edge-tts.com) are accepted but, as of December 2026, answer in
+    Tanja's or Christoph's voice (same length audio on long sentences), so they
+    were removed by user request; Bernd, Elke, Gisela, Kasper, Klarissa, Klaus,
+    Louisa, Maja and Ralf are refused (close code 1007). Before adding a voice,
+    check it isn't one of these two under another name.
+  - `piper`: offline, `piper-tts` (`from piper_tts import PiperVoice`; `import
+    piper` is deprecated). A voice downloads once from Hugging Face
+    `rhasspy/piper-voices` into `%LOCALAPPDATA%\dict-anki\piper-voices`
+    (Linux: `$XDG_DATA_HOME` or `~/.local/share`, then `dict-anki/piper-voices`)
+    through `.part` files, with progress; an interrupted worker stops it. Loaded
+    voices stay cached; a lock runs one Piper job at a time. Output is WAV.
+- **Only the chosen voices are called** (user request): the preview generates
+  just the clips its templates need, in their voices; opening Settings calls
+  nothing. **▶ Preview** speaks that token's text from this card (a fixed
+  sample if the card has none), once per voice and speed, then replays it from
+  memory; a clip the card already has (passed in as `clips`) plays without a
+  call. On Save, clips already heard become the card's clips; only clips in
+  voices not heard yet are generated.
+- After Save, untouched fields re-render; edited fields keep their edits, with
+  each changed clip's `[sound:…]` tag renamed to the new voice's file.
+- File names, `audio_filename(voice, text, speed)`: `{engine}-{SHA-1 in five
+  groups of eight}.mp3` (HyperTTS convention; Piper `.wav`). Google's default
+  voices at normal speed hash as before (German: the text alone, English:
+  `"en:"` + text), so earlier clips are reused. Any other voice hashes
+  `"{voice}:{text}"`, plus `":{speed}%"` when not normal, so no voice or speed
+  overwrites a clip that existing cards play.
+- No silent fallback to another engine: a failed clip shows "⚠ {engine}: reason"
+  (Regenerate retries; Settings picks another voice), and Add leaves its tag out.
+- All engines replace ` | ` with `, ` when speaking singular/plural.
 
 ## Regression checks and verification boundaries
 
@@ -324,7 +487,23 @@ inline tokens, no empty lines beside blocks, separate @Declension, @Link last,
 /@ silent tokens, gender colours, escaping, format-1 template upgrade,
 card_sides), collapsed German/English sentences, @Audio sources and languages,
 the @ completer (filter, Enter, Tab, undo) and Enter for a new line, hover
-samples, legacy mapping conversion, fields no card shows, the row preview (first
+samples, legacy mapping conversion, fields no card shows, voices (per-token
+choice, speed and persistence, clip names, each engine's request and speed
+mocked, Piper download and cancel, Settings beside Regenerate, no generation on
+opening Settings, ▶ Preview once then from memory or from the card's clips, Save
+renaming sound tags in edited fields and reusing previews), Insert (button left
+of Preview, form inputs from the templates, no @Audio row, @Image always
+rich and one line: Ctrl+V picture, file copied, 🖼 file and rejection, text,
+titled 20 px chips centred on the line, no format bar; manual card HTML
+and link, card media shown in the popup without download and stored on Add
+only while in a field; the rich text switch: on by default, none on Link, text
+kept, the format bar only on the focused input, bar/Ctrl+I formatting, colours, a picture in a sentence, off/on restore; paste
+keeping fonts/sizes/colours/links/highlights while dropping page colours and
+javascript: links; lists and tables; picture downloads once per address,
+data: URLs, failures, "Copy image"; display-only colours with real ones
+exported; copy/paste between editors; Ctrl+Shift+V and its menu entry; rich
+card HTML with plain speech; a list ending a collapsed section kept inside it
+after a preview edit; wide pictures narrowed in the preview), the row preview (first
 card's order, name + template labels, Edit / Preview and HTML tabs kept in step,
 black display with black text shown white but stored black), its field views
 (selectable/editable, an edit keeping collapsed sections, sound tag and [+],
@@ -352,4 +531,5 @@ checks can still pass known card templates to the preview and skip
 - Startup writes icon to `~/.local/share/icons/hicolor/256x256/apps/dict-anki.png`.
 - `setApplicationName("dict-anki")` matches desktop `StartupWMClass=dict-anki`.
 - Legacy `dict-anki` / `dict_anki` config/media/desktop identifiers are compatibility
-  names only. Dictionary, grammar and image requests use Glosbe; audio uses gTTS.
+  names only. Dictionary, grammar and image requests use Glosbe; audio uses the
+  chosen TTS engines.

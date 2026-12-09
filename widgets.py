@@ -208,6 +208,7 @@ def plain_html(html: str) -> str:
 _SOUND_RE = re.compile(r"\[sound:([^\]]+)\]")
 _ZWSP = chr(0x200B)   # keeps a marker anchor alive through Qt rich-text edits
 FIELD_WRAPPER = '<div style="text-align:center;color:black">'
+_MAX_PICTURE_WIDTH = 440   # a wider picture shows this wide in the preview only; the field keeps it
 
 
 class FieldView(QTextBrowser):
@@ -292,7 +293,10 @@ class FieldView(QTextBrowser):
 
     def loadResource(self, kind, url):
         if kind == QTextDocument.ResourceType.ImageResource.value:
-            return self._images.get(url.toString())
+            image = self._images.get(url.toString())
+            if image is not None and image.width() > _MAX_PICTURE_WIDTH:   # a pasted screenshot, say
+                return image.scaledToWidth(_MAX_PICTURE_WIDTH, Qt.TransformationMode.SmoothTransformation)
+            return image
         return None
 
     # setHtml() clears Qt's undo stack, so undo/redo walk field-HTML snapshots.
@@ -366,7 +370,7 @@ class FieldView(QTextBrowser):
             details.insert(0, header)
             details.name = "div"
             # A named anchor at the end of the section's last block marks where it stops after edits.
-            end = (details.find_all(["p", "td", "th"]) or [header])[-1]
+            end = (details.find_all(["p", "td", "th", "li"]) or [header])[-1]
             end.append(soup.new_tag("a", attrs={"name": f"section-end:{index}"}))
             end.append(_ZWSP)
         html = _SOUND_RE.sub(lambda m: f'<a href="sound:{escape(m.group(1), quote=True)}" '

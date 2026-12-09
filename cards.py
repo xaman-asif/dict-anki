@@ -22,7 +22,7 @@ TOKEN_HELP = {
     "Link": "Glosbe [+] link, always in the field's bottom-right corner",
     "Audio": "Pronunciation of the content before it (German or English voice); "
              "on its own, the German word. /@ before that content: sound only, no text",
-    "Image": "Picture chosen in the preview; empty with No image",
+    "Image": "Picture chosen in the preview; empty with No image. A card typed in Insert: its @Image input",
 }
 TOKENS = list(TOKEN_HELP)
 # Saved settings from before templates mapped each field to one fixed option.
@@ -36,9 +36,15 @@ LEGACY_OPTIONS = {
 }
 GENDER_COLORS = {"m": "red", "f": "blue", "n": "green"}
 _ARTICLE_GENDER = {"der": "m", "die": "f", "das": "n"}
-_SPOKEN = {"German word", "German Sentence", "English word", "English Sentence"}
+# What @Audio can speak, and in which language.
+SPOKEN = {"German word": "de", "German Sentence": "de", "English word": "en", "English Sentence": "en"}
+# Voices before they could be chosen; their clips keep their file names.
+DEFAULT_VOICES = {"de": "google/de", "en": "google/en"}
+NORMAL_SPEED = 100   # a clip's speed, in percent of normal
 # Collapsed sections: always lines of their own, whatever is typed around them.
 _BLOCKS = {"German Sentence", "English Sentence", "Declension"}
+# A rich text item that is a block (a list or table), not a line of inline HTML.
+BLOCK_ITEM = re.compile(r"<(?:ul|ol|table)\b", re.IGNORECASE)
 # Tokens that began their own line before templates kept what is typed between tokens.
 _OWN_LINE = {"German word", "German Sentence", "English word", "English Sentence", "Image"}
 # "//" first (a written "/"), then tokens, longest names first; "@Images" is text,
@@ -136,6 +142,67 @@ def combine_meanings(meanings: list[dict]) -> dict:
     }
 
 
+def manual_card(values: dict[str, str], rich=()) -> dict:
+    """A card from text typed in the Insert form: `values` maps a token to what was
+    typed, sentences, meanings and declension a line each; "Link" is a URL. Tokens
+    in `rich` hold an item of HTML per line (the form's rich text editor: a
+    paragraph, list or table, pictures included), used as written; the others
+    are plain text, and the word and meanings bold. "Image" is what the @Image
+    input holds. The same keys and HTML as combine_meanings(), so templates,
+    @Audio and the preview work as for a Glosbe card; @Audio speaks the text
+    without formatting. A der/die/das word gets its gender colour."""
+    def lines(token: str) -> list[str]:
+        text = values.get(token, "")
+        if token in rich:
+            return [line.strip() for line in text.split("\n") if _plain(line) or "<img" in line]
+        return [escape(" ".join(line.split())) for line in text.splitlines() if line.strip()]
+
+    def bold(token: str, html: str) -> str:
+        return html if token in rich else f"<b>{html}</b>"
+
+    def paragraph(item: str, lang: str, margin: str) -> str:
+        tag = "div" if BLOCK_ITEM.match(item) else "p"   # a list or table can't be inside a <p>
+        return f'<{tag} lang="{lang}" style="margin:{margin} 0">{item}</{tag}>'
+
+    word_html = join_lines(lines("German word"))
+    word = _plain(word_html)
+    color = GENDER_COLORS.get(_ARTICLE_GENDER.get(word.split(" ", 1)[0].casefold(), "") if word else "")
+    style = f' style="color:{color}"' if color else ""
+    german_sentences = lines("German Sentence")
+    english_lines = lines("English word")
+    english_sentences = lines("English Sentence")
+    declension = lines("Declension")
+    url = values.get("Link", "").strip()
+    if url and not re.match(r"(?i)https?://", url):
+        url = "https://" + url
+    return {
+        "german": word or "New card",
+        "audio_text": word,
+        "headword_html": f'<span lang="de"{style}>{bold("German word", word_html)}</span>' if word_html else "",
+        "german_sentences": german_sentences,
+        "german_sentences_html": (_collapsed("Beispielsätze", "".join(
+            paragraph(s, "de", "12px") for s in german_sentences)) if german_sentences else ""),
+        "english_words": [text for text in map(_plain, english_lines) if text],
+        "english_html": _inline_blocks("".join(
+            f'<div lang="en"><div style="font-size:1.15em;margin:0">{bold("English word", line)}</div></div>'
+            for line in english_lines)),
+        "english_sentences": english_sentences,
+        "english_sentences_html": (_collapsed("Example sentences", "".join(
+            paragraph(s, "en", "6px") for s in english_sentences)) if english_sentences else ""),
+        "declension": _collapsed("Noun declension", join_lines(declension)) if declension else "",
+        "image_html": join_lines(lines("Image")),
+        "link_html": (f'<div style="text-align:right"><a style="color:#0078d4" href="{escape(url, quote=True)}" '
+                      f'title="{"Open in Glosbe" if "glosbe.com/" in url else "Open link"}">[+]</a></div>'
+                      if url else ""),
+    }
+
+
+def tokens_used(templates) -> list[str]:
+    """Tokens the templates write, shown or /@ silent, in the order they first appear."""
+    return list(dict.fromkeys(name for template in templates
+                              for kind, name in parse_template(template) if kind != "text"))
+
+
 def parse_template(template: str) -> list[tuple[str, str]]:
     """("token", name), ("silent", name) for /@name, and ("text", text) for what
     is typed between them, kept as typed (spaces, commas, new lines); "//" is a
@@ -174,7 +241,19 @@ def upgrade_template(template: str) -> str:
 
 
 def _plain(html: str) -> str:
-    return " ".join(unescape(re.sub(r"<[^>]+>", "", re.sub(r"(?i)<br\s*/?>", " ", html))).split())
+    """Text of HTML for speech: line breaks and the ends of list items and table cells are spaces."""
+    spaced = re.sub(r"(?i)<br\s*/?>|</(?:p|div|li|td|th|tr)>", " ", html)
+    return " ".join(unescape(re.sub(r"<[^>]+>", "", spaced)).split())
+
+
+def join_lines(items) -> str:
+    """Lines of inline HTML joined by <br>; a list or table is a block of its own and needs none."""
+    out = ""
+    for index, item in enumerate(items):
+        if index and not BLOCK_ITEM.match(item) and not BLOCK_ITEM.match(items[index - 1]):
+            out += "<br>"
+        out += item
+    return out
 
 
 def speech(card: dict, token: str) -> tuple[str, str]:
@@ -195,29 +274,48 @@ def _spoken_tokens(parts: list[tuple[str, str]]):
     before it, the German word."""
     previous = None
     for kind, value in parts:
-        if kind != "text" and value in _SPOKEN:
+        if kind != "text" and value in SPOKEN:
             previous = value
         elif kind != "text" and value == "Audio":
             yield kind, previous or "German word"
 
 
-def field_audio(template: str, card: dict) -> list[tuple[str, str]]:
-    """(language, text) of every clip the template needs, in order."""
-    requests = (speech(card, token) for kind, token in _spoken_tokens(parse_template(template))
+def clip_request(card: dict, token: str, voices: dict | None = None) -> tuple[str, str, int]:
+    """(voice, text, speed) of the clip @Audio makes for `token`: the voice and
+    speed chosen for the token (`voices`, from Settings), else Google's in the
+    text's language at normal speed."""
+    language, text = speech(card, token)
+    voice, speed = (voices or {}).get(token, (DEFAULT_VOICES[language], NORMAL_SPEED))
+    return voice, text, speed
+
+
+def field_audio(template: str, card: dict, voices: dict | None = None) -> list[tuple[str, str, int]]:
+    """(voice, text, speed) of every clip the template needs, in order."""
+    requests = (clip_request(card, token, voices) for kind, token in _spoken_tokens(parse_template(template))
                 if kind == "token")
     return [request for request in requests if request[1]]
 
 
-def audio_filename(language: str, text: str) -> str:
-    """google-{sha1 in five groups}.mp3 (HyperTTS style). German hashes the text
-    alone, as before, so earlier files are reused; other languages add theirs."""
-    digest = hashlib.sha1((text if language == "de" else f"{language}:{text}").encode()).hexdigest()
-    return "google-" + "-".join(digest[i:i + 8] for i in range(0, 40, 8)) + ".mp3"
+def audio_filename(voice: str, text: str, speed: int = NORMAL_SPEED) -> str:
+    """{engine}-{sha1 in five groups}.mp3 (HyperTTS style; Piper's are .wav).
+    Google's German and English voices at normal speed hash as before voices
+    could be chosen (German the text alone, English "en:" and the text), so
+    earlier files are reused; other voices hash their id (and a speed other than
+    normal) too, so no voice or speed overwrites another's clip."""
+    engine = voice.split("/", 1)[0]
+    key = f"{voice}:{text}" + (f":{speed}%" if speed != NORMAL_SPEED else "")
+    if speed == NORMAL_SPEED:
+        key = {"google/de": text, "google/en": f"en:{text}"}.get(voice, key)
+    digest = hashlib.sha1(key.encode()).hexdigest()
+    return (f"{engine}-" + "-".join(digest[i:i + 8] for i in range(0, 40, 8))
+            + (".wav" if engine == "piper" else ".mp3"))
 
 
-def render_field(template: str, card: dict, image: str = "", sounds: dict | None = None) -> str:
+def render_field(template: str, card: dict, image: str = "", sounds: dict | None = None,
+                 voices: dict | None = None) -> str:
     """A field's HTML for the preview and Anki. `image` is the chosen picture's
-    <img> or ""; `sounds` maps (language, text) to a clip's file name. Black and
+    <img> or ""; `sounds` maps (voice, text) to a clip's file name, `voices` each
+    spoken token to its voice (see clip_request). Black and
     centred; the headword carries its gender colour; @Link sits bottom-right;
     typed text stays where it was typed, a new line as <br>."""
     sounds = sounds or {}
@@ -229,14 +327,14 @@ def render_field(template: str, card: dict, image: str = "", sounds: dict | None
         "English word": card["english_html"],
         "English Sentence": card["english_sentences_html"],
         "Declension": card["declension"],
-        "Image": image,
+        "Image": image or card.get("image_html", ""),   # a typed card's @Image input
     }
     items, link = [], False   # [kind, value]: "text" as typed, else "inline"/"block" HTML
     for kind, value in parts:
         if kind == "text":
             items.append(["text", value])
         elif value == "Audio":
-            name = sounds.get(speech(card, next(spoken)[1]))
+            name = sounds.get(clip_request(card, next(spoken)[1], voices))
             if kind == "token" and name:
                 items.append(["inline", f"[sound:{name}]"])
         elif kind == "silent":
@@ -245,7 +343,7 @@ def render_field(template: str, card: dict, image: str = "", sounds: dict | None
             link = True
         elif content[value]:
             items.append(["block" if value in _BLOCKS else "inline", content[value]])
-    if link:   # always the bottom-right corner
+    if link and card["link_html"]:   # always the bottom-right corner
         items.append(["block", card["link_html"]])
     pieces = []
     for index, (kind, value) in enumerate(items):

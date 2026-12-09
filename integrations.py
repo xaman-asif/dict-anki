@@ -1,6 +1,5 @@
-"""AnkiConnect, saved settings, and German/English pronunciation audio."""
+"""AnkiConnect and saved settings."""
 import base64
-import io
 import json
 import locale
 from pathlib import Path
@@ -47,16 +46,3 @@ def load_config() -> dict:
 def save_config(config: dict):
     # Explicit UTF-8: Windows' default code page cannot encode every deck name.
     CONFIG_PATH.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-def tts_audio(text: str, lang: str = "de") -> bytes | None:
-    """Google TTS in the text's own language (an English voice for English).
-    Singular/plural read naturally instead of the separator."""
-    try:
-        from gtts import gTTS
-        tts = gTTS(text=text.replace(" | ", ", "), lang=lang)
-        buf = io.BytesIO()
-        tts.write_to_fp(buf)
-        return buf.getvalue()
-    except Exception:
-        return None

@@ -25,6 +25,7 @@ from cards import (
     upgrade_template,
 )
 from glosbe import fetch_search
+from insert_form import InsertDialog
 from integrations import anki, load_config, save_config
 from preview import PreviewDialog
 from widgets import ContentLabel, FitScrollArea, TemplateEdit, plain_html, primary
@@ -515,6 +516,12 @@ class MainWindow(QMainWindow):
         bot.setContentsMargins(0, 4, 0, 0)
         self.status_lbl = QLabel()
         self.status_lbl.setStyleSheet("color: #858585; font-size: 12px;")
+        self.insert_btn = QPushButton("Insert")
+        self.insert_btn.setMinimumHeight(36)
+        self.insert_btn.setFixedWidth(100)
+        self.insert_btn.setEnabled(False)
+        self.insert_btn.setToolTip("Type a card yourself: a form with an input for each @variable in Field Mapping")
+        self.insert_btn.clicked.connect(self._open_insert)
         self.preview_btn = QPushButton("Preview")
         self.preview_btn.setMinimumHeight(36)
         self.preview_btn.setFixedWidth(100)
@@ -522,6 +529,8 @@ class MainWindow(QMainWindow):
         primary(self.preview_btn)
         self.preview_btn.clicked.connect(self._open_preview)
         bot.addWidget(self.status_lbl, 1)
+        bot.addWidget(self.insert_btn)
+        bot.addSpacing(6)
         bot.addWidget(self.preview_btn)
         vbox.addLayout(bot)
 
@@ -820,34 +829,60 @@ class MainWindow(QMainWindow):
         return [it for it in (lst.item(i) for i in range(lst.count()))
                 if it.data(Qt.ItemDataRole.UserRole) and it.checkState() == Qt.CheckState.Checked]
 
-    def _open_preview(self):
-        selected = [item.data(Qt.ItemDataRole.UserRole) for item in self._checked_items()]
-        if not selected:
-            return
-
+    def _preview_setup(self) -> tuple[str, str, dict[str, str]] | None:
+        """Deck, note type and templates for a preview, saved; None (and a hint)
+        when every template is empty: the popup would be empty."""
         deck      = self.deck_combo.currentText()
         model     = self.model_combo.currentText()
         templates = {f: e.text().strip() for f, e in self.field_edits.items()}
-        if not any(templates.values()):   # the popup would be empty
+        if not any(templates.values()):
             self._set_status("Type @ in a Field Mapping box to choose what an Anki field gets")
-            return
-
+            return None
         self.config["deck"]  = deck
         self.config["model"] = model
         self.config.setdefault("templates", {})[model] = templates
         save_config(self.config)
+        return deck, model, templates
 
+    def _show_preview(self, card: dict, images: list[dict], deck: str, model: str,
+                      templates: dict[str, str], parent=None) -> bool:
+        """Preview & Add for `card`; true once the note was added."""
         dlg = PreviewDialog(
-            card          = combine_meanings(selected),
-            images        = self._search_data.get("images", []),
+            card          = card,
+            images        = images,
             deck          = deck,
             model         = model,
             templates     = templates,
             hidden_fields = {f for f, t in templates.items() if t and self._not_shown(f)},
             card_templates = self._card_templates,
-            parent        = self,
+            config        = self.config,   # Settings saves the chosen voices in it
+            parent        = parent or self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
+        return dlg.exec() == QDialog.DialogCode.Accepted
+
+    def _open_insert(self):
+        """A card typed by hand: the Insert form, then Preview & Add."""
+        setup = self._preview_setup()
+        if setup is None:
+            return
+        deck, model, templates = setup
+        form = InsertDialog(
+            templates,
+            lambda card, parent: self._show_preview(card, [], deck, model, templates, parent),
+            parent=self)
+        if form.exec() == QDialog.DialogCode.Accepted:
+            self._set_status(f"✓  Added your card to '{deck}'")
+
+    def _open_preview(self):
+        selected = [item.data(Qt.ItemDataRole.UserRole) for item in self._checked_items()]
+        if not selected:
+            return
+        setup = self._preview_setup()
+        if setup is None:
+            return
+        deck, model, templates = setup
+        if self._show_preview(combine_meanings(selected), self._search_data.get("images", []),
+                              deck, model, templates):
             self._set_status(f"✓  Added card with {len(selected)} meaning(s) to '{deck}'")
             self.results_list.blockSignals(True)
             for i in range(self.results_list.count()):
@@ -859,6 +894,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_btn(self):
         self.preview_btn.setEnabled(bool(self._checked_items()) and bool(self.deck_combo.currentText()))
+        self.insert_btn.setEnabled(bool(self.deck_combo.currentText()))
         self._update_samples()
 
     def _set_status(self, msg: str):
