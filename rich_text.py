@@ -45,7 +45,7 @@ _CHIP = (32.0, 20.0)      # a compact editor's picture: thumbnail width at most,
 _CHIP_TEXT = 180           # its title at most (px)
 _OBJECT = "￼"            # a picture (or other object) in a QTextDocument
 _LINE_SEPARATOR = " "    # <br> or Shift+Enter: a new line within a paragraph
-_OWN_FORMAT = "application/x-dict-anki-rich"   # copied from these editors: card colours already
+_OWN_FORMAT = "application/x-dict-anki-rich-html"   # copied from these editors: card colours already
 # Display-only adjustments keep what the card gets in format properties of their own.
 _USER = QTextFormat.Property.UserProperty.value
 _CARD_COLOR = _USER + 1    # the card's text colour where the editor shows another ("" = the card's own)
@@ -479,6 +479,21 @@ def items_html(items) -> str:
     return "".join(item if BLOCK_ITEM.match(item) else f'<p style="margin:0">{item}</p>' for item in items)
 
 
+def clipboard_mime(document: QTextDocument) -> QMimeData:
+    """`document` as other programs get it: inline HTML, <br> only between lines.
+    Qt's own clipboard HTML wraps even one word in <p>, which Anki pastes as a
+    <div>; a TTS add-on reads that as a line break and puts it in the clip's name."""
+    items = card_items(document)
+    while items and not items[0]:
+        items.pop(0)
+    while items and not items[-1]:
+        items.pop()
+    mime = QMimeData()
+    mime.setHtml(join_lines(items))
+    mime.setText(plain_text(document).strip("\n"))
+    return mime
+
+
 def _inline_html(block) -> str:
     """A paragraph as inline HTML; neighbouring runs with the same style share one <span>."""
     runs = []   # (link, style, html)
@@ -786,14 +801,13 @@ class RichTextEdit(QTextEdit):
         return source.hasUrls() or source.hasImage() or super().canInsertFromMimeData(source)
 
     def createMimeDataFromSelection(self) -> QMimeData:
-        """The selection as the card's HTML (its real colours and sizes)."""
+        """The selection as the card's HTML (its real colours and sizes); for
+        these editors also with its paragraphs."""
         fragment = self.textCursor().selection()
         document = QTextDocument()
         QTextCursor(document).insertFragment(fragment)
-        mime = QMimeData()
-        mime.setHtml(items_html(card_items(document)))
-        mime.setText(plain_text(document))
-        mime.setData(_OWN_FORMAT, b"1")
+        mime = clipboard_mime(document)
+        mime.setData(_OWN_FORMAT, items_html(card_items(document)).encode())
         return mime
 
     def insertFromMimeData(self, source):
@@ -808,9 +822,10 @@ class RichTextEdit(QTextEdit):
 
     def _insert(self, source, problems: list[str]):
         files = [url.toLocalFile() for url in source.urls() if url.isLocalFile()] if source.hasUrls() else []
-        if source.hasHtml():
+        own = source.hasFormat(_OWN_FORMAT)
+        if own or source.hasHtml():
             document = QTextDocument()
-            document.setHtml(source.html())
+            document.setHtml(bytes(source.data(_OWN_FORMAT)).decode() if own else source.html())
             text = document.toPlainText()
             if source.hasImage() and text.count(_OBJECT) == 1 and not text.replace(_OBJECT, "").strip():
                 # "Copy image": the picture itself, not a download of its address.
@@ -820,7 +835,7 @@ class RichTextEdit(QTextEdit):
                 if name:
                     self._insert_pictures([name])
                     return
-            self.textCursor().insertFragment(self._prepared(document, source.hasFormat(_OWN_FORMAT), problems))
+            self.textCursor().insertFragment(self._prepared(document, own, problems))
         elif files:   # copied in the file manager, or dropped
             names = [name for name in (self._picture_file(path, problems) for path in files) if name]
             self._insert_pictures(names)

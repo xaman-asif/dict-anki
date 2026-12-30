@@ -28,7 +28,7 @@ from glosbe import fetch_search
 from insert_form import InsertDialog
 from integrations import anki, load_config, save_config
 from preview import PreviewDialog
-from widgets import ContentLabel, FitScrollArea, TemplateEdit, plain_html, primary
+from widgets import ContentLabel, FitScrollArea, PlainCopyLabel, TemplateEdit, plain_html, primary
 
 APP_STYLE = """
     QMainWindow, QDialog, QWidget {
@@ -226,15 +226,7 @@ def _make_section_header(title: str) -> QListWidgetItem:
 _TEXT_MARGIN = 4   # QTextDocument's default margin; row labels use the same
 
 
-def _plain_selection(text: str) -> str:
-    """QLabel.selectedText() marks paragraphs, frames and table cells with
-    special characters; copy them as line breaks."""
-    for mark in ("\u2029", "\u2028", "\ufdd0", "\ufdd1"):
-        text = text.replace(mark, "\n")
-    return re.sub(r"\n{2,}", "\n", text.replace("\xa0", " ")).strip("\n")
-
-
-class _SelectableMeaning(QLabel):
+class _SelectableMeaning(PlainCopyLabel):
     """A result row's text, selectable with the mouse. Clicking still makes the
     row current; Ctrl+C without a selection and right-click reach the list."""
     def __init__(self, view: QListWidget, item: QListWidgetItem, parent: QWidget):
@@ -249,9 +241,6 @@ class _SelectableMeaning(QLabel):
         self.setCursor(Qt.CursorShape.IBeamCursor)
         self.setStyleSheet("background: transparent;")   # row colours show through
 
-    def selected_plain_text(self) -> str:
-        return _plain_selection(self.selectedText())
-
     def mousePressEvent(self, event):
         # Keep the clicked row current without scrolling it under the cursor.
         auto_scroll = self._view.hasAutoScroll()
@@ -259,15 +248,6 @@ class _SelectableMeaning(QLabel):
         self._view.setCurrentItem(self._item)
         self._view.setAutoScroll(auto_scroll)
         super().mousePressEvent(event)
-
-    def keyPressEvent(self, event):
-        if event.matches(QKeySequence.StandardKey.Copy):
-            # Plain text, not the dark theme's colours. No selection: row copy.
-            if self.hasSelectedText():
-                QApplication.clipboard().setText(self.selected_plain_text())
-            event.setAccepted(self.hasSelectedText())
-            return
-        super().keyPressEvent(event)
 
     def contextMenuEvent(self, event):
         event.ignore()   # the list's menu offers Copy for this selection

@@ -523,6 +523,56 @@ def check_insert(qt):
     assert view.loadResource(QTextDocument.ResourceType.ImageResource.value, QUrl("wide.png")).width() == 440
 
 
+def check_clipboard(qt):
+    """Copied text has no line break or invisible character that Anki would paste
+    (AwesomeTTS puts them in its clip's name): no <p>/<div>, newline or marker."""
+    copy_key = (Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+    label = widgets.ContentLabel("der Eingang | die Eingänge (noun)")
+    label.setSelection(0, 11)
+    QTest.keyClick(label, *copy_key)
+    assert qt.clipboard().text() == "der Eingang" and not qt.clipboard().mimeData().hasHtml()
+
+    view = widgets.FieldView({})
+    view.set_content(widgets.FIELD_WRAPPER + '<b>der Eingang</b>[sound:a.mp3]<details><summary>Sätze</summary>'
+                     "<p>Satz eins.</p><p>Satz zwei.</p></details></div>")
+    view._on_link(QUrl("section:0"))
+    html = view.html()
+
+    def copied(first: str, last: str):
+        cursor = view.document().find(first)
+        cursor.setPosition(view.document().find(last).selectionEnd(), QTextCursor.MoveMode.KeepAnchor)
+        view.setTextCursor(cursor)
+        QTest.keyClick(view, *copy_key)
+        mime = qt.clipboard().mimeData()
+        return mime.text(), mime.html()
+
+    assert copied("der", "Eingang") == ("der Eingang", "<b>der Eingang</b>")
+    assert copied("der", "🔊") == ("der Eingang", "<b>der Eingang</b>")   # 🔊 is the view's, not text
+    assert copied("Satz zwei", widgets._ZWSP) == ("Satz zwei.", "Satz zwei.")   # nor its end marker
+    assert copied("Satz eins", "zwei.") == ("Satz eins.\nSatz zwei.", "Satz eins.<br>Satz zwei.")
+    cursor = view.document().find("Satz zwei.")
+    cursor.select(QTextCursor.SelectionType.BlockUnderCursor)   # takes the line break before it too
+    view.setTextCursor(cursor)
+    mime = view.createMimeDataFromSelection()
+    assert (mime.text(), mime.html()) == ("Satz zwei.", "Satz zwei.")
+    # Inside the preview a selection keeps its sound: cut and pasted back, nothing is lost.
+    cursor = view.document().find("🔊")
+    view.setTextCursor(cursor)
+    view.cut()
+    assert "[sound:a.mp3]" not in view.html()
+    view.paste()
+    assert view.html().count("[sound:a.mp3]") == html.count("[sound:a.mp3]") == 1
+
+    editor = rich_text.RichTextEdit()
+    editor.setHtml("<p>eins</p><p>zwei</p>")
+    editor.selectAll()
+    mime = editor.createMimeDataFromSelection()
+    assert (mime.text(), mime.html()) == ("eins\nzwei", "eins<br>zwei")
+    other = rich_text.RichTextEdit()
+    other.insertFromMimeData(mime)
+    assert rich_text.card_items(other.document()) == ["eins", "zwei"]   # paragraphs stay between editors
+
+
 def check_rich_text(qt):
     """Insert form (user request): each text input but @Link has a "Rich text"
     switch that makes it a rich text editor; pasting keeps the source's
@@ -710,6 +760,7 @@ def check_rich_text(qt):
     again = rich_text.RichTextEdit()
     again.insertFromMimeData(copied)
     assert rich_text.card_items(again.document()) == [exported]
+    check_clipboard(qt)
     # The same from a page: black there is the page's text colour, not formatting.
     page = rich_text.RichTextEdit()
     page.insertFromMimeData(_mime(html=exported))
@@ -979,7 +1030,7 @@ def check():
     label.setSelection(0, 0)
     QTest.mouseClick(label, Qt.MouseButton.LeftButton)
     assert lst.currentItem() is first  # Clicking text still selects the row.
-    assert app._plain_selection("a\u2029b\ufdd0c\ufdd1\u2029") == "a\nb\nc"
+    assert widgets.plain_selection("a\u2029b\ufdd0c\ufdd1\u2029") == "a\nb\nc"
 
     # Labels are persistent editors; checkbox clicks and Space must still toggle.
     def click_check(item):

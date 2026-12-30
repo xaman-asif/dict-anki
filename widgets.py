@@ -4,14 +4,16 @@ import re
 from html import escape
 
 from bs4 import BeautifulSoup
-from PyQt6.QtCore import Qt, QSize, QEvent, pyqtSignal
+from PyQt6.QtCore import QMimeData, Qt, QSize, QEvent, pyqtSignal
 from PyQt6.QtGui import (
-    QDesktopServices, QFont, QFontMetrics, QKeySequence, QStandardItem, QStandardItemModel, QTextCursor,
+    QClipboard, QDesktopServices, QFont, QFontMetrics, QKeySequence, QStandardItem, QStandardItemModel, QTextCursor,
     QTextDocument,
 )
 from PyQt6.QtWidgets import (
-    QCompleter, QLabel, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QTextBrowser,
+    QApplication, QCompleter, QLabel, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QTextBrowser,
 )
+
+from rich_text import clipboard_mime
 
 
 def primary(btn: QPushButton) -> QPushButton:
@@ -21,13 +23,54 @@ def primary(btn: QPushButton) -> QPushButton:
     return btn
 
 
-class ContentLabel(QLabel):
+def plain_selection(text: str) -> str:
+    """QLabel.selectedText() marks paragraphs, frames and table cells with
+    special characters; copy them as line breaks."""
+    for mark in ("\u2029", "\u2028", "\ufdd0", "\ufdd1"):
+        text = text.replace(mark, "\n")
+    return re.sub(r"\n{2,}", "\n", text.replace("\xa0", " ")).strip("\n")
+
+
+class PlainCopyLabel(QLabel):
+    """Copies its selection as plain text. QLabel's own copy adds HTML with a
+    <p>, which pastes into Anki as a line of its own (and the theme's colours)."""
+    def selected_plain_text(self) -> str:
+        return plain_selection(self.selectedText())
+
+    def _copy(self):
+        QApplication.clipboard().setText(self.selected_plain_text())
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Copy):
+            if self.hasSelectedText():
+                self._copy()
+            event.setAccepted(self.hasSelectedText())   # none: the parent's copy, if any
+            return
+        super().keyPressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        clipboard = QApplication.clipboard()
+        if self.hasSelectedText() and clipboard.supportsSelection():   # Linux: middle-click paste
+            clipboard.setText(self.selected_plain_text(), QClipboard.Mode.Selection)
+
+
+class ContentLabel(PlainCopyLabel):
     """Selectable text; only for the headword below the search bar."""
     def __init__(self, text: str = "", parent=None):
         super().__init__(text, parent)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse
                                      | Qt.TextInteractionFlag.TextSelectableByKeyboard)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        copy = menu.addAction("Copy")
+        copy.setEnabled(self.hasSelectedText())
+        copy.triggered.connect(self._copy)
+        menu.addAction("Select All").triggered.connect(lambda: self.setSelection(0, len(self.text())))
+        menu.exec(event.globalPos())
+        menu.deleteLater()
 
 
 class AutoFitLabel(QLabel):
@@ -206,6 +249,7 @@ def plain_html(html: str) -> str:
 
 
 _SOUND_RE = re.compile(r"\[sound:([^\]]+)\]")
+_VIEW_FORMAT = "application/x-dict-anki-field"   # a preview selection with its links and markers
 _ZWSP = chr(0x200B)   # keeps a marker anchor alive through Qt rich-text edits
 FIELD_WRAPPER = '<div style="text-align:center;color:black">'
 _MAX_PICTURE_WIDTH = 440   # a wider picture shows this wide in the preview only; the field keeps it
@@ -320,6 +364,28 @@ class FieldView(QTextBrowser):
 
     def redo(self):
         self._restore_edit(self._history_index + 1)
+
+    def createMimeDataFromSelection(self) -> QMimeData:
+        """The selected text without the view's markers (invisible characters,
+        🔊); pasted into a preview field, everything as selected."""
+        document = QTextDocument()
+        QTextCursor(document).insertFragment(self.textCursor().selection())
+        for mark in (_ZWSP, "🔊"):
+            found = document.find(mark)
+            while not found.isNull():
+                if mark == _ZWSP or found.charFormat().anchorHref().startswith("sound:"):
+                    found.removeSelectedText()
+                found = document.find(mark, found)
+        mime = clipboard_mime(document)
+        mime.setData(_VIEW_FORMAT, super().createMimeDataFromSelection().html().encode())
+        return mime
+
+    def insertFromMimeData(self, source):
+        if source.hasFormat(_VIEW_FORMAT):
+            own = QMimeData()
+            own.setHtml(bytes(source.data(_VIEW_FORMAT)).decode())
+            source = own
+        super().insertFromMimeData(source)
 
     def contextMenuEvent(self, event):
         menu = self.createStandardContextMenu(event.pos())
