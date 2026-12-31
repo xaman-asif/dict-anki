@@ -532,6 +532,28 @@ def check_clipboard(qt):
     QTest.keyClick(label, *copy_key)
     assert qt.clipboard().text() == "der Eingang" and not qt.clipboard().mimeData().hasHtml()
 
+    # A result row keeps its bold word (user request), not the theme's colour or its table.
+    row = widgets.CopyLabel('<div style="color:#d4d4d4"><div><b>sleep in</b> <small>verb</small></div><table><tr>'
+                            "<td>😀 Ich plane <b>auszuschlafen</b>.</td><td>I plan to <strong>sleep in</strong>."
+                            "</td></tr></table></div>")
+    row.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    document = QTextDocument()
+    document.setHtml(row.text())
+    german, english = "😀 Ich plane <b>auszuschlafen</b>.", "I plan to <b>sleep in</b>."
+
+    def row_copied(first: str, last: str):
+        start, end = document.find(first).selectionStart(), document.find(last).selectionEnd()
+        row.setSelection(start, end - start)
+        QTest.keyClick(row, *copy_key)
+        mime = qt.clipboard().mimeData()
+        return mime.text(), mime.html()
+
+    assert row_copied("😀", "auszuschlafen.") == ("😀 Ich plane auszuschlafen.", german)
+    assert row_copied("plane", "auszu") == ("plane auszu", "plane <b>auszu</b>")
+    assert row_copied("Ich", "plane") == ("Ich plane", "")   # nothing emphasised: plain text only
+    assert row_copied("😀", "to sleep in.") == ("😀 Ich plane auszuschlafen.\nI plan to sleep in.",
+                                               german + "<br>" + english)
+
     view = widgets.FieldView({})
     view.set_content(widgets.FIELD_WRAPPER + '<b>der Eingang</b>[sound:a.mp3]<details><summary>Sätze</summary>'
                      "<p>Satz eins.</p><p>Satz zwei.</p></details></div>")

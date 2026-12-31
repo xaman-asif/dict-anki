@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
     QApplication, QCompleter, QLabel, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QTextBrowser,
 )
 
-from rich_text import clipboard_mime
+from rich_text import clipboard_mime, emphasis_mime
 
 
 def primary(btn: QPushButton) -> QPushButton:
@@ -31,14 +31,29 @@ def plain_selection(text: str) -> str:
     return re.sub(r"\n{2,}", "\n", text.replace("\xa0", " ")).strip("\n")
 
 
-class PlainCopyLabel(QLabel):
-    """Copies its selection as plain text. QLabel's own copy adds HTML with a
-    <p>, which pastes into Anki as a line of its own (and the theme's colours)."""
-    def selected_plain_text(self) -> str:
-        return plain_selection(self.selectedText())
+class CopyLabel(QLabel):
+    """Copies its selection with its emphasis (bold, italic…) only. QLabel's own
+    copy adds HTML with a <p>, which pastes into Anki as a line of its own, and
+    the theme's colours."""
+    def selected_mime(self) -> QMimeData:
+        text = self.selectedText()
+        if not Qt.mightBeRichText(self.text()):
+            mime = QMimeData()
+            mime.setText(plain_selection(text))
+            return mime
+        # QLabel gives no access to its document; an equal one has the same positions.
+        document = QTextDocument()
+        document.setHtml(self.text())
+        cursor = QTextCursor(document)
+        cursor.setPosition(self.selectionStart())
+        cursor.setPosition(self.selectionStart() + len(text.encode("utf-16-le")) // 2,   # Qt counts UTF-16 units
+                           QTextCursor.MoveMode.KeepAnchor)
+        selected = QTextDocument()
+        QTextCursor(selected).insertFragment(cursor.selection())
+        return emphasis_mime(selected)
 
     def _copy(self):
-        QApplication.clipboard().setText(self.selected_plain_text())
+        QApplication.clipboard().setMimeData(self.selected_mime())
 
     def keyPressEvent(self, event):
         if event.matches(QKeySequence.StandardKey.Copy):
@@ -52,10 +67,10 @@ class PlainCopyLabel(QLabel):
         super().mouseReleaseEvent(event)
         clipboard = QApplication.clipboard()
         if self.hasSelectedText() and clipboard.supportsSelection():   # Linux: middle-click paste
-            clipboard.setText(self.selected_plain_text(), QClipboard.Mode.Selection)
+            clipboard.setMimeData(self.selected_mime(), QClipboard.Mode.Selection)
 
 
-class ContentLabel(PlainCopyLabel):
+class ContentLabel(CopyLabel):
     """Selectable text; only for the headword below the search bar."""
     def __init__(self, text: str = "", parent=None):
         super().__init__(text, parent)

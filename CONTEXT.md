@@ -153,10 +153,12 @@ Windows uses `venv\Scripts\python.exe` instead of `venv/bin/python`.
 - Ctrl+C copies checked rows in current order, otherwise current row. Right-click:
   **Copy checked**, **Copy this row**. Copy retains complete bilingual block.
   With text selected in a row, Ctrl+C and the menu's first item **Copy** copy that
-  selection as plain text (the HTML would carry the dark theme's colours).
+  selection with its emphasis (bold, italic) but not the dark theme's colours.
 - **Never let Qt's own clipboard HTML out.** It wraps even one word in `<p>`,
   which Anki pastes as a `<div>`; AwesomeTTS reads that as a line break and puts
-  it in the sound file's name. Labels copy plain text (`widgets.PlainCopyLabel`);
+  it in the sound file's name. Labels (`widgets.CopyLabel`) use
+  `rich_text.emphasis_mime()`: only `<b>`, `<i>`… (user request: an example's
+  bold word stays bold), a line per paragraph or table cell;
   the preview and the Insert editors use `rich_text.clipboard_mime()`: inline
   HTML, `<br>` only between lines, without the preview's U+200B and 🔊 markers.
   Private formats (`_VIEW_FORMAT`, `_OWN_FORMAT`) keep links, sounds and

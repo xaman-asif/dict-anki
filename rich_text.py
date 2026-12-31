@@ -494,6 +494,31 @@ def clipboard_mime(document: QTextDocument) -> QMimeData:
     return mime
 
 
+def emphasis_mime(document: QTextDocument) -> QMimeData:
+    """`document`'s text with only its emphasis (<b>, <i>, <sup>…): no colours,
+    sizes or tables, a line per paragraph or table cell. HTML only if there is any."""
+    lines, texts = [], []
+    block = document.begin()
+    while block.isValid():
+        text = block.text().replace("\xa0", " ").replace(_LINE_SEPARATOR, "\n")
+        if text.strip():
+            html = ""
+            fragments = block.begin()
+            while not fragments.atEnd():
+                fragment = fragments.fragment()
+                piece = escape(fragment.text().replace("\xa0", " "), quote=False)
+                html += _tagged(piece, fragment.charFormat()).replace(_LINE_SEPARATOR, "<br>")
+                fragments += 1
+            lines.append(html)
+            texts.append(text)
+        block = block.next()
+    mime = QMimeData()
+    mime.setText("\n".join(texts))
+    if any(re.search(r"<(?!br>)", line) for line in lines):
+        mime.setHtml("<br>".join(lines))
+    return mime
+
+
 def _inline_html(block) -> str:
     """A paragraph as inline HTML; neighbouring runs with the same style share one <span>."""
     runs = []   # (link, style, html)

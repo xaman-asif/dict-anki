@@ -28,7 +28,7 @@ from glosbe import fetch_search
 from insert_form import InsertDialog
 from integrations import anki, load_config, save_config
 from preview import PreviewDialog
-from widgets import ContentLabel, FitScrollArea, PlainCopyLabel, TemplateEdit, plain_html, primary
+from widgets import ContentLabel, CopyLabel, FitScrollArea, TemplateEdit, plain_html, primary
 
 APP_STYLE = """
     QMainWindow, QDialog, QWidget {
@@ -226,7 +226,7 @@ def _make_section_header(title: str) -> QListWidgetItem:
 _TEXT_MARGIN = 4   # QTextDocument's default margin; row labels use the same
 
 
-class _SelectableMeaning(PlainCopyLabel):
+class _SelectableMeaning(CopyLabel):
     """A result row's text, selectable with the mouse. Clicking still makes the
     row current; Ctrl+C without a selection and right-click reach the list."""
     def __init__(self, view: QListWidget, item: QListWidgetItem, parent: QWidget):
@@ -611,8 +611,8 @@ class MainWindow(QMainWindow):
         menu    = QMenu(self)
         label   = self.results_list.itemWidget(item) if item is not None else None
         if isinstance(label, _SelectableMeaning) and label.hasSelectedText():
-            selection = label.selected_plain_text()
-            menu.addAction("Copy").triggered.connect(lambda: QApplication.clipboard().setText(selection))
+            selection = label.selected_mime()
+            menu.addAction("Copy").triggered.connect(lambda: QApplication.clipboard().setMimeData(selection))
             menu.addSeparator()
         copy_checked = menu.addAction(f"Copy checked ({len(checked)})" if checked else "Copy checked")
         copy_checked.setEnabled(bool(checked))
