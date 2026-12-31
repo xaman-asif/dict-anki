@@ -115,10 +115,10 @@ def _parse_results(soup: BeautifulSoup, word: str) -> list[dict]:
             lines.extend(_text(p) for p in paragraphs)
             for lang, paragraph in zip(("de", "en"), paragraphs):
                 examples[lang].append(_inline_html(paragraph).strip())
-            cells = "".join(f'<td lang="{lang}" '
-                            f'style="width:50%;vertical-align:top;padding:6px 10px">'
-                            f'{_inline_html(p).strip()}</td>' for lang, p in zip(("de", "en"), paragraphs))
-            html.append(f'<table style="width:100%;border-left:2px solid #888;margin:8px 0"><tr>{cells}</tr></table>')
+            # The translation goes below its sentence, not beside it (user request).
+            rows = "".join(f'<tr><td lang="{lang}" style="padding:{padding}">{_inline_html(p).strip()}</td></tr>'
+                           for lang, padding, p in zip(("de", "en"), ("6px 10px 1px", "1px 10px 6px"), paragraphs))
+            html.append(f'<table style="width:100%;border-left:2px solid #888;margin:8px 0">{rows}</table>')
         html.append("</div>")
         english_html.append("</div>")
         results.append({

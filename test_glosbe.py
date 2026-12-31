@@ -823,6 +823,9 @@ def check():
     assert "[..]" not in results[1]["html"]
     assert "wiktionary" not in results[0]["html"]
     assert '<strong>Eingang</strong>' in results[0]["html"]
+    # Search results show an example's translation below it, not beside it (user request).
+    rows = BeautifulSoup(results[0]["html"], "html.parser").select("table tr")
+    assert [[cell["lang"] for cell in row.select("td")] for row in rows[:2]] == [["de"], ["en"]]
     assert "Sie hat" not in results[0]["english_html"]
     assert "She saw" in results[0]["english_examples"][0]
     assert results[0]["german_examples"] == ['Sie hat einen jungen Mann am <strong>Eingang</strong> gesehen.']

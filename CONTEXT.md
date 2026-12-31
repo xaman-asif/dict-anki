@@ -154,6 +154,8 @@ Windows uses `venv\Scripts\python.exe` instead of `venv/bin/python`.
   **Copy checked**, **Copy this row**. Copy retains complete bilingual block.
   With text selected in a row, Ctrl+C and the menu's first item **Copy** copy that
   selection with its emphasis (bold, italic) but not the dark theme's colours.
+- An example's English translation is below its German sentence, not beside it
+  (user request).
 - **Never let Qt's own clipboard HTML out.** It wraps even one word in `<p>`,
   which Anki pastes as a `<div>`; AwesomeTTS reads that as a line break and puts
   it in the sound file's name. Labels (`widgets.CopyLabel`) use
