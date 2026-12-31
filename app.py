@@ -233,6 +233,7 @@ class _SelectableMeaning(CopyLabel):
         super().__init__(parent)
         self._view = view
         self._item = item
+        self._double_clicked = False
         self.setTextFormat(Qt.TextFormat.RichText)
         self.setWordWrap(True)
         self.setMargin(_TEXT_MARGIN)
@@ -248,6 +249,20 @@ class _SelectableMeaning(CopyLabel):
         self._view.setCurrentItem(self._item)
         self._view.setAutoScroll(auto_scroll)
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        super().mouseDoubleClickEvent(event)   # selects a word
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.select_line_at(event.position())
+            self._double_clicked = True
+
+    def mouseMoveEvent(self, event):
+        if not self._double_clicked:   # a shaky hand must not turn the line back into words
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._double_clicked = False
+        super().mouseReleaseEvent(event)
 
     def contextMenuEvent(self, event):
         event.ignore()   # the list's menu offers Copy for this selection

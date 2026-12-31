@@ -4,7 +4,7 @@ import re
 from html import escape
 
 from bs4 import BeautifulSoup
-from PyQt6.QtCore import QMimeData, Qt, QSize, QEvent, pyqtSignal
+from PyQt6.QtCore import QMimeData, QPointF, Qt, QSize, QEvent, pyqtSignal
 from PyQt6.QtGui import (
     QClipboard, QDesktopServices, QFont, QFontMetrics, QKeySequence, QStandardItem, QStandardItemModel, QTextCursor,
     QTextDocument,
@@ -35,15 +35,32 @@ class CopyLabel(QLabel):
     """Copies its selection with its emphasis (bold, italic…) only. QLabel's own
     copy adds HTML with a <p>, which pastes into Anki as a line of its own, and
     the theme's colours."""
+    def _document(self) -> QTextDocument:
+        """QLabel gives no access to its own; this equal one has the same positions and layout."""
+        document = QTextDocument()
+        document.setDocumentMargin(0)
+        document.setDefaultFont(self.font())
+        document.setHtml(self.text())
+        return document
+
+    def select_line_at(self, point: QPointF):
+        """Select the paragraph or table cell at `point`, however many lines it wraps to."""
+        margin = self.margin()
+        area = self.contentsRect().adjusted(margin, margin, -margin, -margin)
+        document = self._document()
+        document.setTextWidth(area.width())
+        position = document.documentLayout().hitTest(point - QPointF(area.topLeft()), Qt.HitTestAccuracy.FuzzyHit)
+        block = document.findBlock(position)
+        if block.length() > 1:
+            self.setSelection(block.position(), block.length() - 1)
+
     def selected_mime(self) -> QMimeData:
         text = self.selectedText()
         if not Qt.mightBeRichText(self.text()):
             mime = QMimeData()
             mime.setText(plain_selection(text))
             return mime
-        # QLabel gives no access to its document; an equal one has the same positions.
-        document = QTextDocument()
-        document.setHtml(self.text())
+        document = self._document()
         cursor = QTextCursor(document)
         cursor.setPosition(self.selectionStart())
         cursor.setPosition(self.selectionStart() + len(text.encode("utf-16-le")) // 2,   # Qt counts UTF-16 units

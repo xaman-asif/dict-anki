@@ -154,6 +154,8 @@ Windows uses `venv\Scripts\python.exe` instead of `venv/bin/python`.
   **Copy checked**, **Copy this row**. Copy retains complete bilingual block.
   With text selected in a row, Ctrl+C and the menu's first item **Copy** copy that
   selection with its emphasis (bold, italic) but not the dark theme's colours.
+  Double-click selects the whole line (user request): the heading, definition or
+  one example sentence, German or English, however it wraps.
 - An example's English translation is below its German sentence, not beside it
   (user request).
 - **Never let Qt's own clipboard HTML out.** It wraps even one word in `<p>`,

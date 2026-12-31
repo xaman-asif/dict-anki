@@ -14,8 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import requests
 from bs4 import BeautifulSoup
-from PyQt6.QtCore import Qt, QMimeData, QPoint, QUrl, QBuffer, QIODevice
-from PyQt6.QtGui import QColor, QContextMenuEvent, QImage, QPixmap, QTextCharFormat, QTextCursor, QTextDocument
+from PyQt6.QtCore import Qt, QEvent, QMimeData, QPoint, QPointF, QUrl, QBuffer, QIODevice
+from PyQt6.QtGui import QColor, QContextMenuEvent, QImage, QMouseEvent, QPixmap, QTextCharFormat, QTextCursor, QTextDocument
 from PyQt6.QtMultimedia import QMediaPlayer
 from PyQt6.QtWidgets import (
     QApplication, QDialog, QFormLayout, QLabel, QLineEdit, QMenu, QPlainTextEdit, QStyle, QStyleOptionViewItem, QTabWidget,
@@ -1055,6 +1055,39 @@ def check():
     label.setSelection(0, 0)
     QTest.mouseClick(label, Qt.MouseButton.LeftButton)
     assert lst.currentItem() is first  # Clicking text still selects the row.
+    # Double-click selects one line: a sentence of one language, even if it wraps (user request).
+    row = app._SelectableMeaning(lst, first, None)
+    row.setText('<div style="color:#d4d4d4"><div style="font-size:1.15em"><b>sleep in</b> <small>verb</small></div>'
+                "<p>to sleep late</p><table style='width:100%;margin:8px 0'><tr>"
+                "<td style='width:50%;padding:6px 10px'>Morgen hab ich frei und plane <b>auszuschlafen</b>.</td>"
+                "<td style='width:50%;padding:6px 10px'>Tomorrow's my day off and I plan to sleep in.</td>"
+                "</tr></table></div>")
+    row.resize(260, row.heightForWidth(260))
+    row.show()
+    qt.processEvents()
+    lines = set()
+    for y in range(8, row.height() - 4, 6):
+        for x in (20, 60, 100, 150, 190, 230):
+            QTest.mouseDClick(row, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+            lines.add(row.selectedText())
+            german_side = x < 130
+            if row.selectedText().startswith(("Morgen", "Tomorrow")):
+                assert row.selectedText().startswith("Morgen") == german_side, (x, y)
+    assert lines == {"sleep in verb", "to sleep late", "Morgen hab ich frei und plane auszuschlafen.",
+                     "Tomorrow's my day off and I plan to sleep in."}, lines
+    # Moving while the second click is held keeps the line.
+    middle = QPoint(60, row.height() - 25)
+    QTest.mousePress(row, Qt.MouseButton.LeftButton, pos=middle)
+    QTest.mouseRelease(row, Qt.MouseButton.LeftButton, pos=middle)
+    qt.sendEvent(row, QMouseEvent(QEvent.Type.MouseButtonDblClick, QPointF(middle), QPointF(middle),
+                                  Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                                  Qt.KeyboardModifier.NoModifier))
+    qt.sendEvent(row, QMouseEvent(QEvent.Type.MouseMove, QPointF(200, 20), QPointF(200, 20),
+                                  Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
+                                  Qt.KeyboardModifier.NoModifier))
+    assert row.selectedText() == "Morgen hab ich frei und plane auszuschlafen."
+    QTest.mouseRelease(row, Qt.MouseButton.LeftButton, pos=middle)
+    row.deleteLater()
     assert widgets.plain_selection("a\u2029b\ufdd0c\ufdd1\u2029") == "a\nb\nc"
 
     # Labels are persistent editors; checkbox clicks and Space must still toggle.
